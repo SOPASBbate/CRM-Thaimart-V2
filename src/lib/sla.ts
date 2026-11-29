@@ -46,18 +46,10 @@ export function computeAlertStage(
 export function needsUserAck(item: CaseItem, nowMs: number): boolean {
   const stage = computeAlertStage(item.sla_due_at, item.status, nowMs);
   if (!stage) return false;
-  const acked = item.my_ack_stages ?? [];
-  if (stage === 'due_today') {
-    return (
-      !acked.includes('due_today') &&
-      !acked.includes('overdue') &&
-      !acked.includes('due_reached')
-    );
-  }
-  if (stage === 'overdue') {
-    return !acked.includes('overdue') && !acked.includes('due_reached');
-  }
-  return false;
+  const todayStr = toLocalDateInput(nowMs);
+  if (!todayStr) return false;
+  const ackDates = item.my_ack_dates ?? [];
+  return !ackDates.includes(todayStr);
 }
 
 export function formatThaiDate(value: string | null | undefined): string {

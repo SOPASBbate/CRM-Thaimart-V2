@@ -1,7 +1,7 @@
 import type { Team, UserPublic } from '../types.ts';
 
-export const MAX_NOTE_MENTIONS = 10;
-export const MAX_CASE_MENTIONS = 20;
+export const MAX_NOTE_MENTIONS = 1000;
+export const MAX_CASE_MENTIONS = 1000;
 
 export interface ActiveMentionQuery {
   startIndex: number;
@@ -84,8 +84,7 @@ export function filterMentionCandidates(
         if (!aStarts && bStarts) return 1;
       }
       return a.display_name.localeCompare(b.display_name, 'th');
-    })
-    .slice(0, 8);
+    });
 }
 
 export function filterCombinedMentionCandidates(
@@ -125,7 +124,6 @@ export function filterCombinedMentionCandidates(
       }
       return a.name.localeCompare(b.name, 'th');
     })
-    .slice(0, 5)
     .map(
       (team): MentionCandidate => ({
         kind: 'team',
@@ -136,7 +134,6 @@ export function filterCombinedMentionCandidates(
     );
 
   const matchedUsers = filterMentionCandidates(users, query, excludeUid)
-    .slice(0, 7)
     .map(
       (user): MentionCandidate => ({
         kind: 'user',
@@ -269,12 +266,10 @@ export function resolveMentionTargetsFromText(
   return {
     users: Array.from(foundUsers.values())
       .sort((a, b) => a.index - b.index)
-      .map((entry) => entry.user)
-      .slice(0, MAX_NOTE_MENTIONS),
+      .map((entry) => entry.user),
     teams: Array.from(foundTeams.values())
       .sort((a, b) => a.index - b.index)
-      .map((entry) => entry.team)
-      .slice(0, MAX_NOTE_MENTIONS),
+      .map((entry) => entry.team),
   };
 }
 

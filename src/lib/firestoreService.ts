@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   onSnapshot,
   query,
@@ -35,7 +36,6 @@ import {
   summarizeAttachments,
 } from './attachments.ts';
 import { getSafeCaseUrl, MAX_CASE_LINK_LENGTH, normalizeCaseUrl } from './caseLink.ts';
-import { MAX_CASE_MENTIONS, MAX_NOTE_MENTIONS } from './mentions.ts';
 import { computeAlertStage, computeLiveSlaState, needsUserAck, toLocalDateInput } from './sla.ts';
 import type {
   AckHistoryEntry,
@@ -385,6 +385,75 @@ export async function bootstrapFirstAdmin(input: {
   }
 }
 
+function mapUserDocToPublic(uid: string, uData: Record<string, unknown>): UserPublic {
+  const rawUsername = uData.username ? String(uData.username) : '';
+  return {
+    id: uid,
+    uid,
+    staff_id: String(uData.staff_id ?? ''),
+    username: rawUsername || undefined,
+    display_name: String(uData.display_name ?? ''),
+    role: (uData.role as RoleLevel) ?? 'agent',
+    position_id: String(uData.position_id ?? ''),
+    position_name: String(uData.position_name ?? ''),
+    team_id: String(uData.team_id ?? ''),
+    team_name: String(uData.team_name ?? ''),
+    is_active: Boolean(uData.is_active),
+    created_at: timestampToIso(uData.created_at),
+  };
+}
+
+async function fetchAuthoritativeUserProfile(
+  uid: string,
+  fallback?: UserPublic
+): Promise<UserPublic> {
+  const userRef = doc(db, 'users', uid);
+  const snap = await getDocFromServer(userRef).catch(() =>
+    getDoc(userRef).catch((err) => handleFirestoreError(err, OperationType.GET, `users/${uid}`))
+  );
+
+  if (!snap.exists()) {
+    throw new Error('ไม่พบบัญชีผู้ใช้งานนี้ในระบบ กรุณาติดต่อ Admin');
+  }
+
+  const data = snap.data() as Record<string, unknown>;
+  if (data.is_active !== true) {
+    throw new Error('บัญชีนี้ถูกปิดการใช้งาน กรุณาติดต่อ Admin');
+  }
+
+  const mapped = mapUserDocToPublic(uid, data);
+  return {
+    ...mapped,
+    username: mapped.username ?? fallback?.username,
+  };
+}
+
+export function subscribeOwnUserProfile(
+  uid: string,
+  onUpdate: (profile: UserPublic) => void,
+  onUnavailable: (reason: string) => void
+): Unsubscribe {
+  const userRef = doc(db, 'users', uid);
+  return onSnapshot(
+    userRef,
+    (snapshot) => {
+      if (!snapshot.exists()) {
+        onUnavailable('ไม่พบบัญชีผู้ใช้งานนี้ในระบบ กรุณาติดต่อ Admin');
+        return;
+      }
+      const data = snapshot.data() as Record<string, unknown>;
+      if (data.is_active !== true) {
+        onUnavailable('บัญชีนี้ถูกปิดการใช้งาน กรุณาติดต่อ Admin');
+        return;
+      }
+      onUpdate(mapUserDocToPublic(uid, data));
+    },
+    () => {
+      // Ignore transient listener errors; initial auth resolution handles fatal checks
+    }
+  );
+}
+
 export async function resolveAuthenticatedUser(firebaseUser: User): Promise<UserPublic> {
   if (activeBootstrapPromise) {
     await activeBootstrapPromise.catch(() => {});
@@ -394,33 +463,20 @@ export async function resolveAuthenticatedUser(firebaseUser: User): Promise<User
   const emailLower = (firebaseUser.email ?? '').trim().toLowerCase();
 
   const existingUserRef = doc(db, 'users', uid);
-  const existingUserSnap = await getDoc(existingUserRef).catch((err) =>
-    handleFirestoreError(err, OperationType.GET, `users/${uid}`)
-  );
+  const existingUserSnap = await getDocFromServer(existingUserRef)
+    .catch(() => getDoc(existingUserRef))
+    .catch((err) => handleFirestoreError(err, OperationType.GET, `users/${uid}`));
 
   if (existingUserSnap.exists()) {
     const uData = existingUserSnap.data() as Record<string, unknown>;
     if (uData.is_active !== true) {
       throw new Error('บัญชีนี้ถูกปิดการใช้งาน กรุณาติดต่อ Admin');
     }
-    const rawUsername = uData.username
-      ? String(uData.username)
-      : emailLower
-        ? emailLower.split('@')[0]
-        : '';
+    const mapped = mapUserDocToPublic(uid, uData);
+    const fallbackUsername = emailLower ? emailLower.split('@')[0] : '';
     return {
-      id: uid,
-      uid,
-      staff_id: String(uData.staff_id ?? ''),
-      username: rawUsername || undefined,
-      display_name: String(uData.display_name ?? ''),
-      role: (uData.role as RoleLevel) ?? 'agent',
-      position_id: String(uData.position_id ?? ''),
-      position_name: String(uData.position_name ?? ''),
-      team_id: String(uData.team_id ?? ''),
-      team_name: String(uData.team_name ?? ''),
-      is_active: Boolean(uData.is_active),
-      created_at: timestampToIso(uData.created_at),
+      ...mapped,
+      username: mapped.username ?? (fallbackUsername || undefined),
     };
   }
 
@@ -693,14 +749,16 @@ export interface RawCaseDoc {
   updated_at: string;
 }
 
-function sanitizeIdArray(raw: unknown, maxLen: number): string[] {
+const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function sanitizeIdArray(raw: unknown, maxLen = Number.MAX_SAFE_INTEGER): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
-    if (!trimmed || !/^[a-zA-Z0-9_-]{1,128}$/.test(trimmed) || seen.has(trimmed)) continue;
+    if (!trimmed || !VALID_ID_RE.test(trimmed) || seen.has(trimmed)) continue;
     seen.add(trimmed);
     out.push(trimmed);
     if (out.length >= maxLen) break;
@@ -716,13 +774,17 @@ function sanitizeAttachments(raw: unknown): NoteAttachment[] {
     const obj = item as Record<string, unknown>;
     const id = String(obj.id ?? '').trim();
     const name = String(obj.name ?? '').trim().slice(0, 255);
-    const mimeType = String(obj.mime_type ?? 'application/octet-stream').trim().slice(0, 128);
-    const sizeBytes = Math.max(0, Math.round(Number(obj.size_bytes ?? 0)));
+    const mimeType =
+      String(obj.mime_type ?? '').trim().slice(0, 128) || 'application/octet-stream';
+    const rawSize = Number(obj.size_bytes ?? 0);
+    const sizeBytes = Number.isFinite(rawSize)
+      ? Math.min(52_428_800, Math.max(0, Math.round(rawSize)))
+      : 0;
     const rawKind = String(obj.kind ?? 'file');
     const kind: AttachmentKind =
       rawKind === 'image' || rawKind === 'video' || rawKind === 'file' ? rawKind : 'file';
     const url = String(obj.url ?? '').trim().slice(0, 1024);
-    if (!id || !name || !url) continue;
+    if (!id || !VALID_ID_RE.test(id) || !name || !url) continue;
     out.push({ id, name, mime_type: mimeType, size_bytes: sizeBytes, kind, url });
   }
   return out;
@@ -749,8 +811,8 @@ function mapRawCaseSnapshotDoc(id: string, data: Record<string, unknown>): RawCa
     last_ack_level: data.last_ack_level ? String(data.last_ack_level) : null,
     resolved_at: data.resolved_at ? String(data.resolved_at) : null,
     pending_escalation_id: data.pending_escalation_id ? String(data.pending_escalation_id) : '',
-    mentioned_user_ids: sanitizeIdArray(data.mentioned_user_ids, MAX_CASE_MENTIONS),
-    mentioned_team_ids: sanitizeIdArray(data.mentioned_team_ids, MAX_CASE_MENTIONS),
+    mentioned_user_ids: sanitizeIdArray(data.mentioned_user_ids),
+    mentioned_team_ids: sanitizeIdArray(data.mentioned_team_ids),
     created_at: timestampToIso(data.created_at),
     updated_at: timestampToIso(data.updated_at),
   };
@@ -863,34 +925,40 @@ export function enrichCasesForUser(
   myAcks: UserCaseAck[],
   nowMs: number
 ): CaseItem[] {
-  const ackMap = new Map<string, AlertStage[]>();
+  const todayStr = toLocalDateInput(nowMs);
+  const ackStagesMap = new Map<string, AlertStage[]>();
+  const ackDatesMap = new Map<string, Set<string>>();
+
   for (const ack of myAcks) {
-    const key = `${ack.case_id}:${toLocalDateInput(ack.sla_due_at)}`;
-    const list = ackMap.get(key) ?? [];
+    const stageKey = `${ack.case_id}:${toLocalDateInput(ack.sla_due_at)}`;
+    const list = ackStagesMap.get(stageKey) ?? [];
     list.push(ack.ack_stage);
-    ackMap.set(key, list);
+    ackStagesMap.set(stageKey, list);
+
+    const ackDate = toLocalDateInput(ack.ack_at);
+    if (ackDate) {
+      let dateSet = ackDatesMap.get(ack.case_id);
+      if (!dateSet) {
+        dateSet = new Set<string>();
+        ackDatesMap.set(ack.case_id, dateSet);
+      }
+      dateSet.add(ackDate);
+    }
   }
 
   const enriched = rawCases.map((row): CaseItem => {
     const slaState = computeLiveSlaState(row.sla_due_at, row.status, nowMs);
     const alertStage = computeAlertStage(row.sla_due_at, row.status, nowMs);
-    const myAckStages = ackMap.get(`${row.id}:${toLocalDateInput(row.sla_due_at)}`) ?? [];
-
-    let needsAck = false;
-    if (alertStage === 'due_today') {
-      needsAck =
-        !myAckStages.includes('due_today') &&
-        !myAckStages.includes('overdue') &&
-        !myAckStages.includes('due_reached');
-    } else if (alertStage === 'overdue') {
-      needsAck = !myAckStages.includes('overdue') && !myAckStages.includes('due_reached');
-    }
+    const myAckStages = ackStagesMap.get(`${row.id}:${toLocalDateInput(row.sla_due_at)}`) ?? [];
+    const myAckDates = Array.from(ackDatesMap.get(row.id) ?? []);
+    const needsAck = Boolean(alertStage && todayStr && !myAckDates.includes(todayStr));
 
     return {
       ...row,
       sla_state: slaState,
       alert_stage_required: alertStage,
       my_ack_stages: myAckStages,
+      my_ack_dates: myAckDates,
       needs_ack: needsAck,
       ack_level_required: alertStage,
     };
@@ -1043,14 +1111,44 @@ export async function createCaseDoc(
     throw new Error(`เลขเคส "${caseNo}" มีอยู่ในระบบแล้ว`);
   }
 
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
+    throw new Error('สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
+  }
+
+  const authUser = await fetchAuthoritativeUserProfile(activeUid, currentUser);
+  const effectiveTeamId = authUser.team_id;
+  if (!effectiveTeamId || !VALID_ID_RE.test(effectiveTeamId)) {
+    throw new Error('บัญชีของคุณยังไม่ได้ผูกกับทีมในระบบ กรุณาติดต่อ Admin');
+  }
+
+  const teamRef = doc(db, 'teams', effectiveTeamId);
+  const teamSnap = await getDocFromServer(teamRef).catch(() => getDoc(teamRef).catch(() => null));
+  if (!teamSnap?.exists()) {
+    throw new Error(
+      `ไม่พบข้อมูลทีม "${authUser.team_name || effectiveTeamId}" ในระบบ กรุณาติดต่อ Admin เพื่อตรวจสอบทีมที่สังกัด`
+    );
+  }
+  const serverTeamName = String(teamSnap.data()?.name ?? authUser.team_name ?? '').trim();
+  const safeTeamName = (serverTeamName || authUser.team_name.trim() || effectiveTeamId).slice(0, 80);
+  const safeAssigneeName =
+    authUser.display_name.trim().slice(0, 120) ||
+    authUser.username?.trim().slice(0, 120) ||
+    'ผู้ใช้งาน';
+
+  const safeSlaDueAt = input.sla_due_at.trim().slice(0, 64);
+  if (safeSlaDueAt.length < 10) {
+    throw new Error('รูปแบบวันครบกำหนด SLA ไม่ถูกต้อง');
+  }
+
   const requestedId = typeof input.id === 'string' ? input.id.trim() : '';
   const newRef =
-    requestedId && /^[a-zA-Z0-9_-]{1,128}$/.test(requestedId)
+    requestedId && VALID_ID_RE.test(requestedId)
       ? doc(db, 'cases', requestedId)
       : doc(collection(db, 'cases'));
   const resolvedAt = input.status === 'done' ? new Date().toISOString() : '';
 
-  await setDoc(newRef, {
+  const payload = {
     id: newRef.id,
     case_no: caseNo,
     case_url: caseUrl,
@@ -1059,23 +1157,31 @@ export async function createCaseDoc(
     details,
     ...(attachments.length > 0 ? { attachments } : {}),
     status: input.status,
-    team_id: currentUser.team_id,
-    team_name: currentUser.team_name,
-    assignee_id: currentUser.uid,
-    assignee_name: currentUser.display_name.slice(0, 120),
-    created_by: currentUser.uid,
-    sla_due_at: input.sla_due_at.slice(0, 64),
+    team_id: effectiveTeamId,
+    team_name: safeTeamName,
+    assignee_id: authUser.uid,
+    assignee_name: safeAssigneeName,
+    created_by: authUser.uid,
+    sla_due_at: safeSlaDueAt,
     last_ack_at: '',
     last_ack_by: '',
     last_ack_by_name: '',
     last_ack_level: '',
     resolved_at: resolvedAt,
     pending_escalation_id: '',
-    mentioned_user_ids: [],
-    mentioned_team_ids: [],
+    mentioned_user_ids: [] as string[],
+    mentioned_team_ids: [] as string[],
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
-  }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `cases/${newRef.id}`));
+  };
+
+  if (payload.created_by !== activeUid || payload.assignee_id !== activeUid) {
+    throw new Error('ข้อมูลผู้ใช้งานไม่ตรงกับสิทธิ์การเข้าสู่ระบบปัจจุบัน กรุณารีเฟรชหน้าเว็บ');
+  }
+
+  await setDoc(newRef, payload).catch((err) =>
+    handleFirestoreError(err, OperationType.CREATE, `cases/${newRef.id}`)
+  );
 }
 
 export async function updateCaseDoc(
@@ -1097,7 +1203,9 @@ export async function updateCaseDoc(
   },
   existingCases: CaseItem[]
 ): Promise<void> {
-  const isAdmin = currentUser.role === 'admin';
+  const activeUid = auth.currentUser?.uid ?? currentUser.uid;
+  const authUser = await fetchAuthoritativeUserProfile(activeUid, currentUser);
+  const isAdmin = authUser.role === 'admin';
   const nextStatus = input.status ?? editingCase.status;
   // When transitioning into 'done' (or reopening & closing again), restart the 15-day retention timer.
   const resolvedAt =
@@ -1148,7 +1256,7 @@ export async function updateCaseDoc(
     }
   }
 
-  if (isAdmin || currentUser.role === 'tl') {
+  if (isAdmin || authUser.role === 'tl') {
     if (input.team_id && input.team_name) {
       payload.team_id = input.team_id;
       payload.team_name = input.team_name.slice(0, 80);
@@ -1255,9 +1363,16 @@ export async function acknowledgeCaseForUser(
   const ackStage = computeAlertStage(caseItem.sla_due_at, caseItem.status, nowMs);
   if (!ackStage) return;
 
-  const ackKey = `${caseItem.id}_${ackStage}`;
+  const ackDate = toLocalDateInput(nowMs) || toLocalDateInput(Date.now()) || 'ack';
+  const ackKey = `${caseItem.id}_${ackDate}`;
   const ackHistoryRef = doc(collection(db, 'cases', caseItem.id, 'acknowledgments'));
   const ackAtIso = new Date(nowMs).toISOString();
+  const safeUserName =
+    currentUser.display_name.trim().slice(0, 120) ||
+    currentUser.username?.trim().slice(0, 120) ||
+    'ผู้ใช้งาน';
+  const safeSlaDueAt =
+    (toLocalDateInput(caseItem.sla_due_at) || caseItem.sla_due_at).slice(0, 64) || ackDate;
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'users', currentUser.uid, 'case_acks', ackKey), {
@@ -1265,7 +1380,7 @@ export async function acknowledgeCaseForUser(
     case_id: caseItem.id,
     user_id: currentUser.uid,
     ack_stage: ackStage,
-    sla_due_at: caseItem.sla_due_at.slice(0, 64),
+    sla_due_at: safeSlaDueAt,
     ack_at: serverTimestamp(),
   });
 
@@ -1273,7 +1388,7 @@ export async function acknowledgeCaseForUser(
     id: ackHistoryRef.id,
     case_id: caseItem.id,
     user_id: currentUser.uid,
-    user_name: currentUser.display_name.slice(0, 120),
+    user_name: safeUserName,
     ack_level: ackStage,
     note: note.trim().slice(0, 500),
     ack_at: serverTimestamp(),
@@ -1282,7 +1397,7 @@ export async function acknowledgeCaseForUser(
   batch.update(doc(db, 'cases', caseItem.id), {
     last_ack_at: ackAtIso,
     last_ack_by: currentUser.uid,
-    last_ack_by_name: currentUser.display_name.slice(0, 120),
+    last_ack_by_name: safeUserName,
     last_ack_level: ackStage,
     updated_at: serverTimestamp(),
   });
@@ -1300,47 +1415,63 @@ export async function acknowledgeCasesBulkForUser(
   const actionable = targets.filter((c) => needsUserAck(c, nowMs));
   if (actionable.length === 0) return;
 
+  const ackDate = toLocalDateInput(nowMs) || toLocalDateInput(Date.now()) || 'ack';
   const ackAtIso = new Date(nowMs).toISOString();
-  const batch = writeBatch(db);
+  const safeUserName =
+    currentUser.display_name.trim().slice(0, 120) ||
+    currentUser.username?.trim().slice(0, 120) ||
+    'ผู้ใช้งาน';
 
-  for (const item of actionable.slice(0, 150)) {
-    const ackStage = computeAlertStage(item.sla_due_at, item.status, nowMs);
-    if (!ackStage) continue;
+  // Chunk into batches of 5 cases (<= 15 writes, <= 7 unique rule doc reads) to stay safely under Firestore's 20-read batch limit
+  for (let i = 0; i < actionable.length; i += 5) {
+    const chunk = actionable.slice(i, i + 5);
+    const batch = writeBatch(db);
+    let hasWrites = false;
 
-    const ackKey = `${item.id}_${ackStage}`;
-    const ackHistoryRef = doc(collection(db, 'cases', item.id, 'acknowledgments'));
+    for (const item of chunk) {
+      const ackStage = computeAlertStage(item.sla_due_at, item.status, nowMs);
+      if (!ackStage) continue;
 
-    batch.set(doc(db, 'users', currentUser.uid, 'case_acks', ackKey), {
-      id: ackKey,
-      case_id: item.id,
-      user_id: currentUser.uid,
-      ack_stage: ackStage,
-      sla_due_at: item.sla_due_at.slice(0, 64),
-      ack_at: serverTimestamp(),
-    });
+      const ackKey = `${item.id}_${ackDate}`;
+      const ackHistoryRef = doc(collection(db, 'cases', item.id, 'acknowledgments'));
+      const safeSlaDueAt =
+        (toLocalDateInput(item.sla_due_at) || item.sla_due_at).slice(0, 64) || ackDate;
 
-    batch.set(ackHistoryRef, {
-      id: ackHistoryRef.id,
-      case_id: item.id,
-      user_id: currentUser.uid,
-      user_name: currentUser.display_name.slice(0, 120),
-      ack_level: ackStage,
-      note: '',
-      ack_at: serverTimestamp(),
-    });
+      batch.set(doc(db, 'users', currentUser.uid, 'case_acks', ackKey), {
+        id: ackKey,
+        case_id: item.id,
+        user_id: currentUser.uid,
+        ack_stage: ackStage,
+        sla_due_at: safeSlaDueAt,
+        ack_at: serverTimestamp(),
+      });
 
-    batch.update(doc(db, 'cases', item.id), {
-      last_ack_at: ackAtIso,
-      last_ack_by: currentUser.uid,
-      last_ack_by_name: currentUser.display_name.slice(0, 120),
-      last_ack_level: ackStage,
-      updated_at: serverTimestamp(),
-    });
+      batch.set(ackHistoryRef, {
+        id: ackHistoryRef.id,
+        case_id: item.id,
+        user_id: currentUser.uid,
+        user_name: safeUserName,
+        ack_level: ackStage,
+        note: '',
+        ack_at: serverTimestamp(),
+      });
+
+      batch.update(doc(db, 'cases', item.id), {
+        last_ack_at: ackAtIso,
+        last_ack_by: currentUser.uid,
+        last_ack_by_name: safeUserName,
+        last_ack_level: ackStage,
+        updated_at: serverTimestamp(),
+      });
+      hasWrites = true;
+    }
+
+    if (hasWrites) {
+      await batch
+        .commit()
+        .catch((err) => handleFirestoreError(err, OperationType.WRITE, 'cases/acknowledge-bulk'));
+    }
   }
-
-  await batch
-    .commit()
-    .catch((err) => handleFirestoreError(err, OperationType.WRITE, 'cases/acknowledge-bulk'));
 }
 
 export async function fetchCaseAckHistory(caseId: string): Promise<AckHistoryEntry[]> {
@@ -1361,6 +1492,41 @@ export async function fetchCaseAckHistory(caseId: string): Promise<AckHistoryEnt
   });
   entries.sort((a, b) => new Date(b.ack_at).getTime() - new Date(a.ack_at).getTime());
   return entries;
+}
+
+export function subscribeCaseAckHistory(
+  caseId: string,
+  onData: (entries: AckHistoryEntry[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = `cases/${caseId}/acknowledgments`;
+  const q = query(collection(db, 'cases', caseId, 'acknowledgments'), where('case_id', '==', caseId));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const entries: AckHistoryEntry[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          case_id: String(data.case_id ?? caseId),
+          user_id: String(data.user_id ?? ''),
+          user_name: String(data.user_name ?? ''),
+          ack_level: String(data.ack_level ?? ''),
+          note: String(data.note ?? ''),
+          ack_at: timestampToIso(data.ack_at),
+        };
+      });
+      entries.sort((a, b) => new Date(b.ack_at).getTime() - new Date(a.ack_at).getTime());
+      onData(entries);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped as Error);
+      }
+    }
+  );
 }
 
 // ==================== INTERNAL NOTES & EDIT LOGS ====================
@@ -1388,8 +1554,8 @@ export function subscribeCaseInternalNotes(
           previous_sla_due_at: String(data.previous_sla_due_at ?? ''),
           new_sla_due_at: String(data.new_sla_due_at ?? ''),
           attachments: sanitizeAttachments(data.attachments),
-          mentioned_user_ids: sanitizeIdArray(data.mentioned_user_ids, MAX_NOTE_MENTIONS),
-          mentioned_team_ids: sanitizeIdArray(data.mentioned_team_ids, MAX_NOTE_MENTIONS),
+          mentioned_user_ids: sanitizeIdArray(data.mentioned_user_ids),
+          mentioned_team_ids: sanitizeIdArray(data.mentioned_team_ids),
           is_edited: Boolean(data.is_edited),
           last_edited_by: String(data.last_edited_by ?? ''),
           last_edited_by_name: String(data.last_edited_by_name ?? ''),
@@ -1548,18 +1714,39 @@ export async function clearReadNoteNotifications(
   }
 }
 
-const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
-
 async function filterActiveUserUids(
   candidateIds: string[],
   knownActiveUids?: Set<string>
 ): Promise<string[]> {
-  const bounded = Array.from(new Set(candidateIds)).slice(0, 200);
-  if (bounded.length === 0) return [];
+  const uniqueIds = Array.from(new Set(candidateIds));
+  if (uniqueIds.length === 0) return [];
 
-  const activeFlags = await Promise.all(
-    bounded.map(async (uid) => {
-      if (knownActiveUids?.has(uid)) return uid;
+  const missingIds = uniqueIds.filter((uid) => !knownActiveUids?.has(uid));
+  const resolvedSet = new Set<string>();
+  for (const uid of uniqueIds) {
+    if (knownActiveUids?.has(uid)) {
+      resolvedSet.add(uid);
+    }
+  }
+
+  if (missingIds.length > 5) {
+    const usersSnap = await getDocs(
+      query(collection(db, 'users'), where('is_active', '==', true))
+    ).catch(() => null);
+    if (usersSnap) {
+      for (const d of usersSnap.docs) {
+        const data = d.data();
+        const uid = String(data.uid ?? d.id);
+        if (uid && VALID_ID_RE.test(uid)) {
+          resolvedSet.add(uid);
+        }
+      }
+      return uniqueIds.filter((uid) => resolvedSet.has(uid));
+    }
+  }
+
+  const checked = await Promise.all(
+    missingIds.map(async (uid) => {
       try {
         const snap = await getDoc(doc(db, 'users', uid));
         return snap.exists() && snap.data()?.is_active === true ? uid : null;
@@ -1568,8 +1755,11 @@ async function filterActiveUserUids(
       }
     })
   );
+  for (const uid of checked) {
+    if (uid) resolvedSet.add(uid);
+  }
 
-  return activeFlags.filter((uid): uid is string => Boolean(uid));
+  return uniqueIds.filter((uid) => resolvedSet.has(uid));
 }
 
 async function resolveActiveTeamMembers(
@@ -1581,7 +1771,7 @@ async function resolveActiveTeamMembers(
   memberTeamByUid: Map<string, { teamId: string; teamName: string }>;
   activeUidSet: Set<string>;
 }> {
-  const uniqueTeamIds = Array.from(new Set(teamIds)).slice(0, MAX_CASE_MENTIONS);
+  const uniqueTeamIds = Array.from(new Set(teamIds));
   const teamNameById = new Map<string, string>();
   const validTeamIds: string[] = [];
   const memberTeamByUid = new Map<string, { teamId: string; teamName: string }>();
@@ -1638,7 +1828,8 @@ async function collectInternalNoteNotificationRecipients(
   caseItem: CaseItem,
   authorUid: string,
   extraMentionUids: string[] = [],
-  extraMentionTeamIds: string[] = []
+  extraMentionTeamIds: string[] = [],
+  freshCaseData?: Record<string, unknown> | null
 ): Promise<string[]> {
   const candidateIds = new Set<string>();
   const candidateTeamIds = new Set<string>();
@@ -1655,16 +1846,26 @@ async function collectInternalNoteNotificationRecipients(
     candidateTeamIds.add(trimmed);
   };
 
-  addCandidate(caseItem.created_by);
-  addCandidate(caseItem.assignee_id);
+  addCandidate(freshCaseData?.created_by ?? caseItem.created_by);
+  addCandidate(freshCaseData?.assignee_id ?? caseItem.assignee_id);
   for (const mUid of caseItem.mentioned_user_ids ?? []) {
     addCandidate(mUid);
+  }
+  if (Array.isArray(freshCaseData?.mentioned_user_ids)) {
+    for (const mUid of freshCaseData.mentioned_user_ids) {
+      addCandidate(mUid);
+    }
   }
   for (const mUid of extraMentionUids) {
     addCandidate(mUid);
   }
   for (const mTid of caseItem.mentioned_team_ids ?? []) {
     addTeamCandidate(mTid);
+  }
+  if (Array.isArray(freshCaseData?.mentioned_team_ids)) {
+    for (const mTid of freshCaseData.mentioned_team_ids) {
+      addTeamCandidate(mTid);
+    }
   }
   for (const mTid of extraMentionTeamIds) {
     addTeamCandidate(mTid);
@@ -1717,6 +1918,29 @@ async function collectInternalNoteNotificationRecipients(
   return filterActiveUserUids(Array.from(candidateIds), knownActiveUids);
 }
 
+async function commitNoteNotificationsInChunks(
+  recipientUids: string[],
+  buildPayload: (recipientUid: string) => {
+    notifId: string;
+    data: Record<string, unknown>;
+  },
+  errorPath: string
+): Promise<void> {
+  // Chunk at 8 recipients per batch so Firestore rules' 20 document-access limit per batch is never exceeded
+  const CHUNK_SIZE = 8;
+  for (let i = 0; i < recipientUids.length; i += CHUNK_SIZE) {
+    const chunk = recipientUids.slice(i, i + CHUNK_SIZE);
+    const notifBatch = writeBatch(db);
+    for (const recipientUid of chunk) {
+      const { notifId, data } = buildPayload(recipientUid);
+      notifBatch.set(doc(db, 'users', recipientUid, 'note_notifications', notifId), data);
+    }
+    await notifBatch
+      .commit()
+      .catch((err) => handleFirestoreError(err, OperationType.WRITE, errorPath));
+  }
+}
+
 export async function createInternalNoteDoc(
   currentUser: UserPublic,
   caseItem: CaseItem,
@@ -1748,39 +1972,50 @@ export async function createInternalNoteDoc(
     }
   }
 
-  const rawMentions = sanitizeIdArray(input.mentionedUserIds, MAX_NOTE_MENTIONS).filter(
-    (uid) => uid !== currentUser.uid
-  );
-  const rawTeamMentions = sanitizeIdArray(input.mentionedTeamIds, MAX_NOTE_MENTIONS);
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
+    throw new Error('สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
+  }
 
-  const [activeMentionUids, teamMentionResolution] = await Promise.all([
+  const rawMentions = sanitizeIdArray(input.mentionedUserIds).filter((uid) => uid !== activeUid);
+  const rawTeamMentions = sanitizeIdArray(input.mentionedTeamIds);
+
+  const [authUser, freshCaseSnap, activeMentionUids, teamMentionResolution] = await Promise.all([
+    fetchAuthoritativeUserProfile(activeUid, currentUser),
+    getDocFromServer(doc(db, 'cases', caseItem.id)).catch(() =>
+      getDoc(doc(db, 'cases', caseItem.id)).catch(() => null)
+    ),
     rawMentions.length > 0 ? filterActiveUserUids(rawMentions) : Promise.resolve([]),
-    resolveActiveTeamMembers(rawTeamMentions, currentUser.uid),
+    resolveActiveTeamMembers(rawTeamMentions, activeUid),
   ]);
 
-  const activeTeamIds = teamMentionResolution.validTeamIds.slice(0, MAX_NOTE_MENTIONS);
+  const freshCaseData = freshCaseSnap?.exists()
+    ? (freshCaseSnap.data() as Record<string, unknown>)
+    : null;
+  const activeTeamIds = teamMentionResolution.validTeamIds;
   const mentionSet = new Set(activeMentionUids);
 
   const recipientUids = await collectInternalNoteNotificationRecipients(
     caseItem,
-    currentUser.uid,
+    authUser.uid,
     activeMentionUids,
-    activeTeamIds
+    activeTeamIds,
+    freshCaseData
   );
 
   const noteRef = doc(collection(db, 'cases', caseItem.id, 'internal_notes'));
-  const batch = writeBatch(db);
+  const noteBatch = writeBatch(db);
   const safeAuthorName =
-    currentUser.display_name.trim().slice(0, 120) ||
-    currentUser.username?.trim().slice(0, 120) ||
+    authUser.display_name.trim().slice(0, 120) ||
+    authUser.username?.trim().slice(0, 120) ||
     'ผู้ใช้งาน';
 
-  batch.set(noteRef, {
+  noteBatch.set(noteRef, {
     id: noteRef.id,
     case_id: caseItem.id,
-    author_id: currentUser.uid,
+    author_id: authUser.uid,
     author_name: safeAuthorName,
-    author_role: currentUser.role,
+    author_role: authUser.role,
     content,
     sla_changed: input.adjustSla,
     previous_sla_due_at: prevSla,
@@ -1796,23 +2031,28 @@ export async function createInternalNoteDoc(
     updated_at: serverTimestamp(),
   });
 
-  const existingCaseMentions = sanitizeIdArray(caseItem.mentioned_user_ids, MAX_CASE_MENTIONS);
+  const existingCaseMentions = Array.isArray(freshCaseData?.mentioned_user_ids)
+    ? freshCaseData.mentioned_user_ids.filter((id): id is string => typeof id === 'string')
+    : sanitizeIdArray(caseItem.mentioned_user_ids);
+  const existingCaseMentionSet = new Set(existingCaseMentions);
   const mergedCaseMentions = Array.from(
     new Set([...existingCaseMentions, ...activeMentionUids])
-  ).slice(0, MAX_CASE_MENTIONS);
-  const caseMentionsAdded = mergedCaseMentions.length > existingCaseMentions.length;
-
-  const existingCaseTeamMentions = sanitizeIdArray(
-    caseItem.mentioned_team_ids,
-    MAX_CASE_MENTIONS
   );
+  const caseMentionsAdded = mergedCaseMentions.some((id) => !existingCaseMentionSet.has(id));
+
+  const existingCaseTeamMentions = Array.isArray(freshCaseData?.mentioned_team_ids)
+    ? freshCaseData.mentioned_team_ids.filter((id): id is string => typeof id === 'string')
+    : sanitizeIdArray(caseItem.mentioned_team_ids);
+  const existingCaseTeamMentionSet = new Set(existingCaseTeamMentions);
   const mergedCaseTeamMentions = Array.from(
     new Set([...existingCaseTeamMentions, ...activeTeamIds])
-  ).slice(0, MAX_CASE_MENTIONS);
-  const caseTeamMentionsAdded = mergedCaseTeamMentions.length > existingCaseTeamMentions.length;
+  );
+  const caseTeamMentionsAdded = mergedCaseTeamMentions.some(
+    (id) => !existingCaseTeamMentionSet.has(id)
+  );
 
   if (input.adjustSla || caseMentionsAdded || caseTeamMentionsAdded) {
-    batch.update(doc(db, 'cases', caseItem.id), {
+    noteBatch.update(doc(db, 'cases', caseItem.id), {
       ...(input.adjustSla ? { sla_due_at: nextSla } : {}),
       ...(caseMentionsAdded ? { mentioned_user_ids: mergedCaseMentions } : {}),
       ...(caseTeamMentionsAdded ? { mentioned_team_ids: mergedCaseTeamMentions } : {}),
@@ -1820,6 +2060,12 @@ export async function createInternalNoteDoc(
     });
   }
 
+  // Step 1: Commit internal note & case update first
+  await noteBatch
+    .commit()
+    .catch((err) => handleFirestoreError(err, OperationType.WRITE, `cases/${caseItem.id}/internal_notes`));
+
+  // Step 2: Fan out bell notifications in safe chunks of 8 recipients per batch
   if (recipientUids.length > 0) {
     const safeCaseNo = caseItem.case_no.trim().slice(0, MAX_CASE_LINK_LENGTH) || caseItem.id;
     const resolvedCaseUrl = getSafeCaseUrl(caseItem.case_url) ?? getSafeCaseUrl(caseItem.case_no);
@@ -1828,38 +2074,41 @@ export async function createInternalNoteDoc(
       content || (attachments.length > 0 ? `แนบไฟล์ ${attachments.length} รายการ` : '')
     ).slice(0, 300);
 
-    for (const recipientUid of recipientUids.slice(0, 450)) {
-      const isDirectMention = mentionSet.has(recipientUid);
-      const teamMention = !isDirectMention
-        ? teamMentionResolution.memberTeamByUid.get(recipientUid)
-        : undefined;
-      const isMention = isDirectMention || Boolean(teamMention);
+    await commitNoteNotificationsInChunks(
+      recipientUids,
+      (recipientUid) => {
+        const isDirectMention = mentionSet.has(recipientUid);
+        const teamMention = !isDirectMention
+          ? teamMentionResolution.memberTeamByUid.get(recipientUid)
+          : undefined;
+        const isMention = isDirectMention || Boolean(teamMention);
 
-      batch.set(doc(db, 'users', recipientUid, 'note_notifications', noteRef.id), {
-        id: noteRef.id,
-        recipient_id: recipientUid,
-        case_id: caseItem.id,
-        note_id: noteRef.id,
-        case_no: safeCaseNo,
-        ...(resolvedCaseUrl ? { case_url: resolvedCaseUrl.slice(0, MAX_CASE_LINK_LENGTH) } : {}),
-        issue_summary: safeIssueSummary,
-        author_id: currentUser.uid,
-        author_name: safeAuthorName,
-        author_role: currentUser.role,
-        note_preview: notePreview,
-        attachment_count: attachments.length,
-        notification_type: isMention ? 'mention' : 'note',
-        ...(teamMention ? { mentioned_team_name: teamMention.teamName.slice(0, 80) } : {}),
-        is_read: false,
-        read_at: '',
-        created_at: serverTimestamp(),
-      });
-    }
+        return {
+          notifId: noteRef.id,
+          data: {
+            id: noteRef.id,
+            recipient_id: recipientUid,
+            case_id: caseItem.id,
+            note_id: noteRef.id,
+            case_no: safeCaseNo,
+            ...(resolvedCaseUrl ? { case_url: resolvedCaseUrl.slice(0, MAX_CASE_LINK_LENGTH) } : {}),
+            issue_summary: safeIssueSummary,
+            author_id: authUser.uid,
+            author_name: safeAuthorName,
+            author_role: authUser.role,
+            note_preview: notePreview,
+            attachment_count: attachments.length,
+            notification_type: isMention ? 'mention' : 'note',
+            ...(teamMention ? { mentioned_team_name: teamMention.teamName.slice(0, 80) } : {}),
+            is_read: false,
+            read_at: '',
+            created_at: serverTimestamp(),
+          },
+        };
+      },
+      `cases/${caseItem.id}/internal_notes/${noteRef.id}/notifications`
+    );
   }
-
-  await batch
-    .commit()
-    .catch((err) => handleFirestoreError(err, OperationType.WRITE, `cases/${caseItem.id}/internal_notes`));
 }
 
 export async function updateInternalNoteDoc(
@@ -1878,37 +2127,48 @@ export async function updateInternalNoteDoc(
   const oldAttachments = sanitizeAttachments(note.attachments ?? []);
   const nextAttachments =
     input.attachments !== undefined ? sanitizeAttachments(input.attachments) : oldAttachments;
-  const oldMentions = sanitizeIdArray(note.mentioned_user_ids, MAX_NOTE_MENTIONS);
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
+    throw new Error('สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
+  }
+
+  const oldMentions = sanitizeIdArray(note.mentioned_user_ids);
   const rawNextMentions =
     input.mentionedUserIds !== undefined
-      ? sanitizeIdArray(input.mentionedUserIds, MAX_NOTE_MENTIONS).filter(
-          (uid) => uid !== currentUser.uid
-        )
+      ? sanitizeIdArray(input.mentionedUserIds).filter((uid) => uid !== activeUid)
       : oldMentions;
 
-  const oldTeamMentions = sanitizeIdArray(note.mentioned_team_ids, MAX_NOTE_MENTIONS);
+  const oldTeamMentions = sanitizeIdArray(note.mentioned_team_ids);
   const rawNextTeamMentions =
     input.mentionedTeamIds !== undefined
-      ? sanitizeIdArray(input.mentionedTeamIds, MAX_NOTE_MENTIONS)
+      ? sanitizeIdArray(input.mentionedTeamIds)
       : oldTeamMentions;
 
   const oldTeamSet = new Set(oldTeamMentions);
   const newlyMentionedTeamIds = rawNextTeamMentions.filter((tid) => !oldTeamSet.has(tid));
 
-  const [nextMentions, teamValidationResult, newlyMentionedTeamResolution] = await Promise.all([
-    input.mentionedUserIds !== undefined && rawNextMentions.length > 0
-      ? filterActiveUserUids(rawNextMentions)
-      : Promise.resolve(rawNextMentions),
-    input.mentionedTeamIds !== undefined && rawNextTeamMentions.length > 0
-      ? resolveActiveTeamMembers(rawNextTeamMentions, currentUser.uid)
-      : Promise.resolve(null),
-    newlyMentionedTeamIds.length > 0
-      ? resolveActiveTeamMembers(newlyMentionedTeamIds, currentUser.uid)
-      : Promise.resolve(null),
-  ]);
+  const [authUser, freshCaseSnap, nextMentions, teamValidationResult, newlyMentionedTeamResolution] =
+    await Promise.all([
+      fetchAuthoritativeUserProfile(activeUid, currentUser),
+      getDocFromServer(doc(db, 'cases', caseItem.id)).catch(() =>
+        getDoc(doc(db, 'cases', caseItem.id)).catch(() => null)
+      ),
+      input.mentionedUserIds !== undefined && rawNextMentions.length > 0
+        ? filterActiveUserUids(rawNextMentions)
+        : Promise.resolve(rawNextMentions),
+      input.mentionedTeamIds !== undefined && rawNextTeamMentions.length > 0
+        ? resolveActiveTeamMembers(rawNextTeamMentions, activeUid)
+        : Promise.resolve(null),
+      newlyMentionedTeamIds.length > 0
+        ? resolveActiveTeamMembers(newlyMentionedTeamIds, activeUid)
+        : Promise.resolve(null),
+    ]);
 
+  const freshCaseData = freshCaseSnap?.exists()
+    ? (freshCaseSnap.data() as Record<string, unknown>)
+    : null;
   const nextTeamMentions = teamValidationResult
-    ? teamValidationResult.validTeamIds.slice(0, MAX_NOTE_MENTIONS)
+    ? teamValidationResult.validTeamIds
     : rawNextTeamMentions;
 
   if (!content && nextAttachments.length === 0) {
@@ -1940,19 +2200,19 @@ export async function updateInternalNoteDoc(
 
   const logRef = doc(collection(db, 'cases', caseItem.id, 'internal_notes', note.id, 'edit_logs'));
   const noteRef = doc(db, 'cases', caseItem.id, 'internal_notes', note.id);
-  const batch = writeBatch(db);
+  const editBatch = writeBatch(db);
   const safeEditorName =
-    currentUser.display_name.trim().slice(0, 120) ||
-    currentUser.username?.trim().slice(0, 120) ||
+    authUser.display_name.trim().slice(0, 120) ||
+    authUser.username?.trim().slice(0, 120) ||
     'ผู้ใช้งาน';
 
-  batch.set(logRef, {
+  editBatch.set(logRef, {
     id: logRef.id,
     note_id: note.id,
     case_id: caseItem.id,
-    editor_id: currentUser.uid,
+    editor_id: authUser.uid,
     editor_name: safeEditorName,
-    editor_role: currentUser.role,
+    editor_role: authUser.role,
     old_content: note.content,
     new_content: content,
     old_sla_due_at: note.new_sla_due_at,
@@ -1966,38 +2226,41 @@ export async function updateInternalNoteDoc(
     edited_at: serverTimestamp(),
   });
 
-  batch.update(noteRef, {
+  editBatch.update(noteRef, {
     content,
     new_sla_due_at: nextSla,
     ...(attachmentsChanged ? { attachments: nextAttachments } : {}),
     ...(mentionsChanged ? { mentioned_user_ids: nextMentions } : {}),
     ...(teamMentionsChanged ? { mentioned_team_ids: nextTeamMentions } : {}),
     is_edited: true,
-    last_edited_by: currentUser.uid,
+    last_edited_by: authUser.uid,
     last_edited_by_name: safeEditorName,
     last_edit_log_id: logRef.id,
     updated_at: serverTimestamp(),
   });
 
-  const existingCaseMentions = sanitizeIdArray(caseItem.mentioned_user_ids, MAX_CASE_MENTIONS);
-  const mergedCaseMentions = Array.from(
-    new Set([...existingCaseMentions, ...nextMentions])
-  ).slice(0, MAX_CASE_MENTIONS);
-  const caseMentionsAdded = mergedCaseMentions.length > existingCaseMentions.length;
+  const existingCaseMentions = Array.isArray(freshCaseData?.mentioned_user_ids)
+    ? freshCaseData.mentioned_user_ids.filter((id): id is string => typeof id === 'string')
+    : sanitizeIdArray(caseItem.mentioned_user_ids);
+  const existingCaseMentionSet = new Set(existingCaseMentions);
+  const mergedCaseMentions = Array.from(new Set([...existingCaseMentions, ...nextMentions]));
+  const caseMentionsAdded = mergedCaseMentions.some((id) => !existingCaseMentionSet.has(id));
 
-  const existingCaseTeamMentions = sanitizeIdArray(
-    caseItem.mentioned_team_ids,
-    MAX_CASE_MENTIONS
-  );
+  const existingCaseTeamMentions = Array.isArray(freshCaseData?.mentioned_team_ids)
+    ? freshCaseData.mentioned_team_ids.filter((id): id is string => typeof id === 'string')
+    : sanitizeIdArray(caseItem.mentioned_team_ids);
+  const existingCaseTeamMentionSet = new Set(existingCaseTeamMentions);
   const mergedCaseTeamMentions = Array.from(
     new Set([...existingCaseTeamMentions, ...nextTeamMentions])
-  ).slice(0, MAX_CASE_MENTIONS);
-  const caseTeamMentionsAdded = mergedCaseTeamMentions.length > existingCaseTeamMentions.length;
+  );
+  const caseTeamMentionsAdded = mergedCaseTeamMentions.some(
+    (id) => !existingCaseTeamMentionSet.has(id)
+  );
 
   const slaEdited = note.sla_changed && nextSla !== note.new_sla_due_at;
 
   if (slaEdited || caseMentionsAdded || caseTeamMentionsAdded) {
-    batch.update(doc(db, 'cases', caseItem.id), {
+    editBatch.update(doc(db, 'cases', caseItem.id), {
       ...(slaEdited ? { sla_due_at: nextSla } : {}),
       ...(caseMentionsAdded ? { mentioned_user_ids: mergedCaseMentions } : {}),
       ...(caseTeamMentionsAdded ? { mentioned_team_ids: mergedCaseTeamMentions } : {}),
@@ -2005,16 +2268,23 @@ export async function updateInternalNoteDoc(
     });
   }
 
-  // Notify any newly @Mentioned colleagues (individual or via newly @Mentioned team) on edit
+  // Step 1: Commit note edit, edit log, and case update
+  await editBatch
+    .commit()
+    .catch((err) =>
+      handleFirestoreError(err, OperationType.UPDATE, `cases/${caseItem.id}/internal_notes/${note.id}`)
+    );
+
+  // Step 2: Notify any newly @Mentioned colleagues (individual or via newly @Mentioned team) in chunks of 8
   const oldMentionSet = new Set(oldMentions);
   const newlyMentioned = nextMentions.filter(
-    (uid) => uid !== currentUser.uid && !oldMentionSet.has(uid)
+    (uid) => uid !== authUser.uid && !oldMentionSet.has(uid)
   );
   const newlyMentionedSet = new Set(newlyMentioned);
   const teamNotifyTargets = new Map<string, string>();
   if (newlyMentionedTeamResolution) {
     for (const [uid, info] of newlyMentionedTeamResolution.memberTeamByUid.entries()) {
-      if (uid !== currentUser.uid && !newlyMentionedSet.has(uid)) {
+      if (uid !== authUser.uid && !newlyMentionedSet.has(uid)) {
         teamNotifyTargets.set(uid, info.teamName);
       }
     }
@@ -2022,7 +2292,7 @@ export async function updateInternalNoteDoc(
 
   const allEditMentionTargets = Array.from(
     new Set([...newlyMentioned, ...Array.from(teamNotifyTargets.keys())])
-  ).slice(0, 450);
+  );
 
   if (allEditMentionTargets.length > 0) {
     const safeCaseNo = caseItem.case_no.trim().slice(0, MAX_CASE_LINK_LENGTH) || caseItem.id;
@@ -2033,35 +2303,36 @@ export async function updateInternalNoteDoc(
     ).slice(0, 300);
     const editNotifId = `${note.id}_m_${logRef.id}`.slice(0, 128);
 
-    for (const recipientUid of allEditMentionTargets) {
-      const teamName = teamNotifyTargets.get(recipientUid);
-      batch.set(doc(db, 'users', recipientUid, 'note_notifications', editNotifId), {
-        id: editNotifId,
-        recipient_id: recipientUid,
-        case_id: caseItem.id,
-        note_id: note.id,
-        case_no: safeCaseNo,
-        ...(resolvedCaseUrl ? { case_url: resolvedCaseUrl.slice(0, MAX_CASE_LINK_LENGTH) } : {}),
-        issue_summary: safeIssueSummary,
-        author_id: currentUser.uid,
-        author_name: safeEditorName,
-        author_role: currentUser.role,
-        note_preview: notePreview,
-        attachment_count: nextAttachments.length,
-        notification_type: 'mention',
-        ...(teamName ? { mentioned_team_name: teamName.slice(0, 80) } : {}),
-        is_read: false,
-        read_at: '',
-        created_at: serverTimestamp(),
-      });
-    }
-  }
-
-  await batch
-    .commit()
-    .catch((err) =>
-      handleFirestoreError(err, OperationType.UPDATE, `cases/${caseItem.id}/internal_notes/${note.id}`)
+    await commitNoteNotificationsInChunks(
+      allEditMentionTargets,
+      (recipientUid) => {
+        const teamName = teamNotifyTargets.get(recipientUid);
+        return {
+          notifId: editNotifId,
+          data: {
+            id: editNotifId,
+            recipient_id: recipientUid,
+            case_id: caseItem.id,
+            note_id: note.id,
+            case_no: safeCaseNo,
+            ...(resolvedCaseUrl ? { case_url: resolvedCaseUrl.slice(0, MAX_CASE_LINK_LENGTH) } : {}),
+            issue_summary: safeIssueSummary,
+            author_id: authUser.uid,
+            author_name: safeEditorName,
+            author_role: authUser.role,
+            note_preview: notePreview,
+            attachment_count: nextAttachments.length,
+            notification_type: 'mention',
+            ...(teamName ? { mentioned_team_name: teamName.slice(0, 80) } : {}),
+            is_read: false,
+            read_at: '',
+            created_at: serverTimestamp(),
+          },
+        };
+      },
+      `cases/${caseItem.id}/internal_notes/${note.id}/notifications`
     );
+  }
 
   // Clean up any removed attachments from backend storage after edit commits
   if (attachmentsChanged) {
@@ -2245,6 +2516,14 @@ export async function createCaseEscalationDoc(
     throw new Error('ไม่สามารถส่งต่อเคสให้ตัวเองได้');
   }
 
+  const activeUid = auth.currentUser?.uid ?? currentUser.uid;
+  const authUser = await fetchAuthoritativeUserProfile(activeUid, currentUser);
+  const safeFromName =
+    authUser.display_name.trim().slice(0, 120) ||
+    authUser.username?.trim().slice(0, 120) ||
+    'ผู้ใช้งาน';
+  const safeFromTeamName = (authUser.team_name.trim() || authUser.team_id).slice(0, 80);
+
   const escRef = doc(collection(db, 'case_escalations'));
   const escLogRef = doc(db, 'cases', caseItem.id, 'escalation_logs', escRef.id);
   const caseRef = doc(db, 'cases', caseItem.id);
@@ -2263,10 +2542,10 @@ export async function createCaseEscalationDoc(
     issue_summary: caseItem.issue_summary.slice(0, 300),
     details_preview: caseItem.details.slice(0, 4000),
     sla_due_at: slaDue,
-    from_user_id: currentUser.uid,
-    from_user_name: currentUser.display_name.slice(0, 120),
-    from_team_id: currentUser.team_id,
-    from_team_name: currentUser.team_name.slice(0, 80),
+    from_user_id: authUser.uid,
+    from_user_name: safeFromName,
+    from_team_id: authUser.team_id,
+    from_team_name: safeFromTeamName,
     to_user_id: targetUser.uid,
     to_user_name: targetUser.display_name.slice(0, 120),
     to_team_id: targetUser.team_id,
@@ -2282,10 +2561,10 @@ export async function createCaseEscalationDoc(
   batch.set(escLogRef, {
     id: escRef.id,
     case_id: caseItem.id,
-    from_user_id: currentUser.uid,
-    from_user_name: currentUser.display_name.slice(0, 120),
-    from_team_id: currentUser.team_id,
-    from_team_name: currentUser.team_name.slice(0, 80),
+    from_user_id: authUser.uid,
+    from_user_name: safeFromName,
+    from_team_id: authUser.team_id,
+    from_team_name: safeFromTeamName,
     to_user_id: targetUser.uid,
     to_user_name: targetUser.display_name.slice(0, 120),
     to_team_id: targetUser.team_id,

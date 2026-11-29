@@ -444,11 +444,11 @@
         },
         "mentioned_user_ids": {
           "type": "array",
-          "description": "Up to 20 UIDs of colleagues @mentioned in this case's internal notes so they can participate across teams."
+          "description": "UIDs of colleagues @mentioned in this case's internal notes so they can participate across teams."
         },
         "mentioned_team_ids": {
           "type": "array",
-          "description": "Up to 20 team IDs @mentioned in this case's internal notes so all active members of those teams can view and participate."
+          "description": "Team IDs @mentioned in this case's internal notes so all active members of those teams can view and participate."
         },
         "created_at": {
           "type": "string",
@@ -578,11 +578,11 @@
         },
         "mentioned_user_ids": {
           "type": "array",
-          "description": "Up to 10 UIDs of colleagues @mentioned in this internal note."
+          "description": "UIDs of colleagues @mentioned in this internal note."
         },
         "mentioned_team_ids": {
           "type": "array",
-          "description": "Up to 10 team IDs @mentioned in this internal note."
+          "description": "Team IDs @mentioned in this internal note."
         },
         "is_edited": {
           "type": "boolean"

@@ -42,10 +42,10 @@ import {
   createInternalNoteDoc,
   deleteCaseDoc,
   deleteInternalNoteDoc,
-  fetchCaseAckHistory,
   fetchInternalNoteEditLogs,
   formatActionErrorMessage,
   generateCaseId,
+  subscribeCaseAckHistory,
   subscribeCaseEscalationLogs,
   subscribeCaseInternalNotes,
   updateCaseDoc,
@@ -56,7 +56,6 @@ import {
   filterCombinedMentionCandidates,
   getMentionTokensForTeam,
   getMentionTokensForUser,
-  MAX_NOTE_MENTIONS,
   removeMentionTokensFromText,
   resolveMentionTargetsFromText,
   splitNoteContentWithMentions,
@@ -324,9 +323,6 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       setNoteNewSla(localDue || getDefaultSlaDate(1));
       setAssigneeId(editingCase.assignee_id);
       setTeamId(editingCase.team_id);
-      fetchCaseAckHistory(editingCase.id)
-        .then((res) => setAckHistory(res))
-        .catch(() => setAckHistory([]));
     } else {
       setDraftCaseId(generateCaseId());
       setCaseNo('');
@@ -344,15 +340,24 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       setNotes([]);
       setEditLogsByNote({});
     }
+  }, [open, editingCaseId, currentUser.uid]);
+
+  useEffect(() => {
+    if (!open || editingCaseId) return;
+    setTeamId(currentUser.team_id);
+    setAssigneeId(currentUser.uid);
   }, [open, editingCaseId, currentUser.uid, currentUser.team_id]);
 
-  // Refresh ack history whenever switching to History tab
+  // Subscribe to real-time SLA acknowledgment logs for the opened case
   useEffect(() => {
-    if (!open || !editingCaseId || activeTab !== 'history') return;
-    fetchCaseAckHistory(editingCaseId)
-      .then((res) => setAckHistory(res))
-      .catch(() => {});
-  }, [open, editingCaseId, activeTab]);
+    if (!open || !editingCaseId) return;
+    const unsub = subscribeCaseAckHistory(
+      editingCaseId,
+      (entries) => setAckHistory(entries),
+      () => setAckHistory([])
+    );
+    return () => unsub();
+  }, [open, editingCaseId]);
 
   // Keep SLA date and assignee synced if updated in real time while modal is open
   useEffect(() => {
@@ -1484,10 +1489,10 @@ export const CaseModal: React.FC<CaseModalProps> = ({
 
     const summaryParts: string[] = [];
     if (mentionedTeams.length > 0) {
-      summaryParts.push(`ทีม ${mentionedTeams.length}/${MAX_NOTE_MENTIONS}`);
+      summaryParts.push(`ทีม ${mentionedTeams.length} ทีม`);
     }
     if (mentionedUsers.length > 0) {
-      summaryParts.push(`ผู้ร่วมงาน ${mentionedUsers.length}/${MAX_NOTE_MENTIONS}`);
+      summaryParts.push(`ผู้ร่วมงาน ${mentionedUsers.length} คน`);
     }
 
     return (

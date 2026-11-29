@@ -226,42 +226,12 @@ service cloud.firestore {
 
     function isValidMentionedNoteIds(list) {
       return list is list &&
-        list.size() <= 10 &&
-        (list.size() < 1 || isValidId(list[0])) &&
-        (list.size() < 2 || isValidId(list[1])) &&
-        (list.size() < 3 || isValidId(list[2])) &&
-        (list.size() < 4 || isValidId(list[3])) &&
-        (list.size() < 5 || isValidId(list[4])) &&
-        (list.size() < 6 || isValidId(list[5])) &&
-        (list.size() < 7 || isValidId(list[6])) &&
-        (list.size() < 8 || isValidId(list[7])) &&
-        (list.size() < 9 || isValidId(list[8])) &&
-        (list.size() < 10 || isValidId(list[9]));
+        (list.size() == 0 || (list.size() >= 1 && isValidId(list[0])));
     }
 
     function isValidMentionedCaseIds(list) {
       return list is list &&
-        list.size() <= 20 &&
-        (list.size() < 1 || isValidId(list[0])) &&
-        (list.size() < 2 || isValidId(list[1])) &&
-        (list.size() < 3 || isValidId(list[2])) &&
-        (list.size() < 4 || isValidId(list[3])) &&
-        (list.size() < 5 || isValidId(list[4])) &&
-        (list.size() < 6 || isValidId(list[5])) &&
-        (list.size() < 7 || isValidId(list[6])) &&
-        (list.size() < 8 || isValidId(list[7])) &&
-        (list.size() < 9 || isValidId(list[8])) &&
-        (list.size() < 10 || isValidId(list[9])) &&
-        (list.size() < 11 || isValidId(list[10])) &&
-        (list.size() < 12 || isValidId(list[11])) &&
-        (list.size() < 13 || isValidId(list[12])) &&
-        (list.size() < 14 || isValidId(list[13])) &&
-        (list.size() < 15 || isValidId(list[14])) &&
-        (list.size() < 16 || isValidId(list[15])) &&
-        (list.size() < 17 || isValidId(list[16])) &&
-        (list.size() < 18 || isValidId(list[17])) &&
-        (list.size() < 19 || isValidId(list[18])) &&
-        (list.size() < 20 || isValidId(list[19]));
+        (list.size() == 0 || (list.size() >= 1 && isValidId(list[0])));
     }
 
     function isMentionedOnCase(caseData) {
@@ -284,10 +254,9 @@ service cloud.firestore {
 
     function isValidCaseRecord(data, docId) {
       return data.keys().hasAll([
-          'id', 'case_no', 'shop_id', 'issue_summary', 'details', 'status',
+          'id', 'case_no', 'issue_summary', 'details', 'status',
           'team_id', 'team_name', 'assignee_id', 'assignee_name', 'created_by',
-          'sla_due_at', 'last_ack_at', 'last_ack_by', 'last_ack_by_name',
-          'last_ack_level', 'resolved_at', 'created_at', 'updated_at'
+          'sla_due_at', 'created_at', 'updated_at'
         ]) &&
         data.keys().hasOnly([
           'id', 'case_no', 'case_url', 'shop_id', 'issue_summary', 'details', 'attachments', 'status',
@@ -300,11 +269,11 @@ service cloud.firestore {
         isValidId(data.id) &&
         data.id == docId &&
         data.case_no is string && data.case_no.size() >= 1 && data.case_no.size() <= 1000 &&
-        (!('case_url' in data) || (data.case_url is string && data.case_url.size() <= 1000)) &&
-        data.shop_id is string && data.shop_id.size() <= 64 &&
+        (!('case_url' in data) || data.case_url == null || (data.case_url is string && data.case_url.size() <= 1000)) &&
+        (!('shop_id' in data) || data.shop_id == null || (data.shop_id is string && data.shop_id.size() <= 64)) &&
         data.issue_summary is string && data.issue_summary.size() >= 1 && data.issue_summary.size() <= 300 &&
         data.details is string && data.details.size() <= 4000 &&
-        (!('attachments' in data) || isValidAttachmentsList(data.attachments)) &&
+        (!('attachments' in data) || data.attachments == null || isValidAttachmentsList(data.attachments)) &&
         isValidCaseStatus(data.status) &&
         isValidId(data.team_id) &&
         data.team_name is string && data.team_name.size() >= 1 && data.team_name.size() <= 80 &&
@@ -312,14 +281,14 @@ service cloud.firestore {
         data.assignee_name is string && data.assignee_name.size() >= 1 && data.assignee_name.size() <= 120 &&
         isValidId(data.created_by) &&
         data.sla_due_at is string && data.sla_due_at.size() >= 10 && data.sla_due_at.size() <= 64 &&
-        data.last_ack_at is string && data.last_ack_at.size() <= 64 &&
-        data.last_ack_by is string && data.last_ack_by.size() <= 128 &&
-        data.last_ack_by_name is string && data.last_ack_by_name.size() <= 120 &&
-        isValidAckLevel(data.last_ack_level) &&
-        data.resolved_at is string && data.resolved_at.size() <= 64 &&
-        (!('pending_escalation_id' in data) || (data.pending_escalation_id is string && data.pending_escalation_id.size() <= 128)) &&
-        (!('mentioned_user_ids' in data) || isValidMentionedCaseIds(data.mentioned_user_ids)) &&
-        (!('mentioned_team_ids' in data) || isValidMentionedCaseIds(data.mentioned_team_ids)) &&
+        (!('last_ack_at' in data) || data.last_ack_at == null || (data.last_ack_at is string && data.last_ack_at.size() <= 64)) &&
+        (!('last_ack_by' in data) || data.last_ack_by == null || (data.last_ack_by is string && data.last_ack_by.size() <= 128)) &&
+        (!('last_ack_by_name' in data) || data.last_ack_by_name == null || (data.last_ack_by_name is string && data.last_ack_by_name.size() <= 120)) &&
+        (!('last_ack_level' in data) || data.last_ack_level == null || isValidAckLevel(data.last_ack_level)) &&
+        (!('resolved_at' in data) || data.resolved_at == null || (data.resolved_at is string && data.resolved_at.size() <= 64)) &&
+        (!('pending_escalation_id' in data) || data.pending_escalation_id == null || (data.pending_escalation_id is string && data.pending_escalation_id.size() <= 128)) &&
+        (!('mentioned_user_ids' in data) || data.mentioned_user_ids == null || isValidMentionedCaseIds(data.mentioned_user_ids)) &&
+        (!('mentioned_team_ids' in data) || data.mentioned_team_ids == null || isValidMentionedCaseIds(data.mentioned_team_ids)) &&
         data.created_at is timestamp &&
         data.updated_at is timestamp;
     }
@@ -352,13 +321,14 @@ service cloud.firestore {
     }
 
     function isValidAttachmentsList(list) {
-      return list is list &&
-        list.size() <= 5 &&
-        (list.size() < 1 || isValidAttachmentItem(list[0])) &&
-        (list.size() < 2 || isValidAttachmentItem(list[1])) &&
-        (list.size() < 3 || isValidAttachmentItem(list[2])) &&
-        (list.size() < 4 || isValidAttachmentItem(list[3])) &&
-        (list.size() < 5 || isValidAttachmentItem(list[4]));
+      return list is list && (
+        list.size() == 0 ||
+        (list.size() == 1 && isValidAttachmentItem(list[0])) ||
+        (list.size() == 2 && isValidAttachmentItem(list[0]) && isValidAttachmentItem(list[1])) ||
+        (list.size() == 3 && isValidAttachmentItem(list[0]) && isValidAttachmentItem(list[1]) && isValidAttachmentItem(list[2])) ||
+        (list.size() == 4 && isValidAttachmentItem(list[0]) && isValidAttachmentItem(list[1]) && isValidAttachmentItem(list[2]) && isValidAttachmentItem(list[3])) ||
+        (list.size() == 5 && isValidAttachmentItem(list[0]) && isValidAttachmentItem(list[1]) && isValidAttachmentItem(list[2]) && isValidAttachmentItem(list[3]) && isValidAttachmentItem(list[4]))
+      );
     }
 
     function isValidInternalNote(data, docId, caseId) {
@@ -747,10 +717,21 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/users/$(userId)) &&
           exists(/databases/$(database)/documents/cases/$(incoming().case_id)) &&
           canReadOrParticipateInCase(get(/databases/$(database)/documents/cases/$(incoming().case_id)).data) &&
-          existsAfter(/databases/$(database)/documents/cases/$(incoming().case_id)/internal_notes/$(incoming().note_id)) &&
           (
-            getAfter(/databases/$(database)/documents/cases/$(incoming().case_id)/internal_notes/$(incoming().note_id)).data.author_id == request.auth.uid ||
-            getAfter(/databases/$(database)/documents/cases/$(incoming().case_id)/internal_notes/$(incoming().note_id)).data.last_edited_by == request.auth.uid
+            (
+              exists(/databases/$(database)/documents/cases/$(incoming().case_id)/internal_notes/$(incoming().note_id)) &&
+              (
+                get(/databases/$(database)/documents/cases/$(incoming().case_id)/internal_notes/$(incoming().note_id)).data.author_id == request.auth.uid ||
+                get(/databases/$(database)/documents/cases/$(incoming().case_id)/internal_notes/$(incoming().note_id)).data.last_edited_by == request.auth.uid
+              )
+            ) ||
+            (
+              existsAfter(/databases/$(database)/documents/cases/$(incoming().case_id)/internal_notes/$(incoming().note_id)) &&
+              (
+                getAfter(/databases/$(database)/documents/cases/$(incoming().case_id)/internal_notes/$(incoming().note_id)).data.author_id == request.auth.uid ||
+                getAfter(/databases/$(database)/documents/cases/$(incoming().case_id)/internal_notes/$(incoming().note_id)).data.last_edited_by == request.auth.uid
+              )
+            )
           );
         allow update: if isActiveUser() && isValidId(userId) && isValidId(notifId) &&
           userId == request.auth.uid &&
@@ -865,17 +846,24 @@ service cloud.firestore {
         isAdmin() ||
         isTL() ||
         existing().team_id == userDoc().team_id ||
-        request.auth.uid in existing().mentioned_user_ids ||
-        userDoc().team_id in existing().mentioned_team_ids
+        ('mentioned_user_ids' in existing() && existing().mentioned_user_ids is list && request.auth.uid in existing().mentioned_user_ids) ||
+        ('mentioned_team_ids' in existing() && existing().mentioned_team_ids is list && userDoc().team_id in existing().mentioned_team_ids)
       );
       allow create: if isActiveUser() && isValidId(caseId) &&
         isValidCaseRecord(incoming(), caseId) &&
+        incoming().keys().hasAll(['shop_id', 'last_ack_at', 'last_ack_by', 'last_ack_by_name', 'last_ack_level', 'resolved_at']) &&
+        incoming().shop_id is string &&
+        incoming().last_ack_at is string &&
+        incoming().last_ack_by is string &&
+        incoming().last_ack_by_name is string &&
+        isValidAckLevel(incoming().last_ack_level) &&
+        incoming().resolved_at is string &&
         incoming().created_by == request.auth.uid &&
         incoming().assignee_id == request.auth.uid &&
         incoming().team_id == userDoc().team_id &&
         (!('pending_escalation_id' in incoming()) || incoming().pending_escalation_id == '') &&
-        (!('mentioned_user_ids' in incoming()) || incoming().mentioned_user_ids.size() == 0) &&
-        (!('mentioned_team_ids' in incoming()) || incoming().mentioned_team_ids.size() == 0) &&
+        (!('mentioned_user_ids' in incoming()) || (incoming().mentioned_user_ids is list && incoming().mentioned_user_ids.size() == 0)) &&
+        (!('mentioned_team_ids' in incoming()) || (incoming().mentioned_team_ids is list && incoming().mentioned_team_ids.size() == 0)) &&
         incoming().created_at == request.time &&
         incoming().updated_at == request.time &&
         exists(/databases/$(database)/documents/teams/$(incoming().team_id));
@@ -966,8 +954,8 @@ service cloud.firestore {
               incoming().diff(existing()).affectedKeys().hasOnly(['mentioned_user_ids', 'mentioned_team_ids', 'sla_due_at', 'updated_at'])
             ) &&
             canReadOrParticipateInCase(existing()) &&
-            (!('mentioned_user_ids' in existing()) || ('mentioned_user_ids' in incoming() && incoming().mentioned_user_ids.hasAll(existing().mentioned_user_ids))) &&
-            (!('mentioned_team_ids' in existing()) || ('mentioned_team_ids' in incoming() && incoming().mentioned_team_ids.hasAll(existing().mentioned_team_ids)))
+            (!('mentioned_user_ids' in existing()) || !(existing().mentioned_user_ids is list) || ('mentioned_user_ids' in incoming() && incoming().mentioned_user_ids is list && incoming().mentioned_user_ids.hasAll(existing().mentioned_user_ids))) &&
+            (!('mentioned_team_ids' in existing()) || !(existing().mentioned_team_ids is list) || ('mentioned_team_ids' in incoming() && incoming().mentioned_team_ids is list && incoming().mentioned_team_ids.hasAll(existing().mentioned_team_ids)))
           )
         );
       allow delete: if isAdmin() && isValidId(caseId);

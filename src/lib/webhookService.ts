@@ -1,0 +1,109 @@
+import { auth } from './firebase.ts';
+import type { TeamWebhookConfig, WebhookEventType } from '../types.ts';
+
+export const DEFAULT_WEBHOOK_EVENTS: WebhookEventType[] = [
+  'escalation',
+  'mention',
+  'sla_due',
+  'sla_overdue',
+];
+
+export const WEBHOOK_EVENT_LABELS: Record<WebhookEventType, string> = {
+  escalation: 'ส่งต่อเคส (Escalate)',
+  mention: 'แท็ก @Mention ใน Internal Note',
+  sla_due: 'เคสถึงกำหนด SLA วันนี้',
+  sla_overdue: 'เคสเกินกำหนด SLA',
+};
+
+async function getAuthHeaders(includeJson = false): Promise<Record<string, string>> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
+  }
+  const idToken = await user.getIdToken();
+  return {
+    Authorization: `Bearer ${idToken}`,
+    ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
+  };
+}
+
+async function parseJsonResponse<T>(resp: Response, fallbackError: string): Promise<T> {
+  const text = await resp.text();
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(text || '{}') as Record<string, unknown>;
+  } catch {
+    throw new Error(resp.ok ? fallbackError : `${fallbackError} (HTTP ${resp.status})`);
+  }
+  if (!resp.ok) {
+    const errMsg = typeof parsed.error === 'string' && parsed.error ? parsed.error : fallbackError;
+    throw new Error(errMsg);
+  }
+  return parsed as T;
+}
+
+export async function fetchAdminTeamWebhooks(): Promise<TeamWebhookConfig[]> {
+  const headers = await getAuthHeaders();
+  const resp = await fetch('/api/admin/webhooks', { headers });
+  const data = await parseJsonResponse<{ webhooks?: TeamWebhookConfig[] }>(
+    resp,
+    'ไม่สามารถโหลดการตั้งค่า Webhook ได้'
+  );
+  return Array.isArray(data.webhooks) ? data.webhooks : [];
+}
+
+export async function saveAdminTeamWebhook(
+  teamId: string,
+  payload: { webhook_url?: string; enabled: boolean; events: WebhookEventType[] }
+): Promise<TeamWebhookConfig> {
+  const headers = await getAuthHeaders(true);
+  const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonResponse<{ webhook: TeamWebhookConfig }>(
+    resp,
+    'ไม่สามารถบันทึกการตั้งค่า Webhook ได้'
+  );
+  return data.webhook;
+}
+
+export async function testAdminTeamWebhook(
+  teamId: string,
+  teamName: string
+): Promise<{ ok: boolean; error?: string; webhook?: TeamWebhookConfig }> {
+  const headers = await getAuthHeaders(true);
+  const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}/test`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ teamName }),
+  });
+  const text = await resp.text();
+  try {
+    const data = JSON.parse(text || '{}') as {
+      ok?: boolean;
+      error?: string;
+      webhook?: TeamWebhookConfig;
+    };
+    return {
+      ok: Boolean(data.ok && resp.ok),
+      error: data.error,
+      webhook: data.webhook,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: `ไม่สามารถทดสอบส่ง Webhook ได้ (HTTP ${resp.status})`,
+    };
+  }
+}
+
+export async function deleteAdminTeamWebhook(teamId: string): Promise<void> {
+  const headers = await getAuthHeaders();
+  const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}`, {
+    method: 'DELETE',
+    headers,
+  });
+  await parseJsonResponse<{ ok?: boolean }>(resp, 'ไม่สามารถลบ Webhook ได้');
+}

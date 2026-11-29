@@ -42,6 +42,7 @@ import {
   subscribeIncomingEscalations,
   subscribeMyCaseAcks,
   subscribeMyNoteNotifications,
+  subscribeOwnUserProfile,
   subscribePositions,
   subscribeRawCases,
   subscribeRejectedOutgoingEscalations,
@@ -50,7 +51,12 @@ import {
   updateCaseDoc,
   type RawCaseDoc,
 } from './lib/firestoreService.ts';
-import { computeAlertStage, computeClosedCaseRetention, needsUserAck } from './lib/sla.ts';
+import {
+  computeAlertStage,
+  computeClosedCaseRetention,
+  needsUserAck,
+  toLocalDateInput,
+} from './lib/sla.ts';
 import type {
   CaseEscalation,
   CaseItem,
@@ -190,6 +196,43 @@ export default function App() {
     };
   }, []);
 
+  // Keep currentUser synced in real time with /users/{uid} so team/role changes never leave stale client state
+  const currentUid = currentUser?.uid ?? null;
+  useEffect(() => {
+    if (!currentUid) return;
+    return subscribeOwnUserProfile(
+      currentUid,
+      (fresh) => {
+        setCurrentUser((prev) => {
+          if (!prev || prev.uid !== fresh.uid) return prev;
+          const nextUsername = fresh.username ?? prev.username;
+          if (
+            prev.staff_id === fresh.staff_id &&
+            prev.username === nextUsername &&
+            prev.display_name === fresh.display_name &&
+            prev.role === fresh.role &&
+            prev.position_id === fresh.position_id &&
+            prev.position_name === fresh.position_name &&
+            prev.team_id === fresh.team_id &&
+            prev.team_name === fresh.team_name &&
+            prev.is_active === fresh.is_active
+          ) {
+            return prev;
+          }
+          return {
+            ...fresh,
+            username: nextUsername,
+          };
+        });
+      },
+      (reason) => {
+        setAuthError(reason);
+        void signOutFirebase().catch(() => {});
+        setCurrentUser(null);
+      }
+    );
+  }, [currentUid]);
+
   // Attach Firestore real-time listeners only after auth is ready and user profile is resolved
   useEffect(() => {
     if (!currentUser) return;
@@ -314,11 +357,12 @@ export default function App() {
       return;
     }
 
+    const todayStr = toLocalDateInput(nowMs);
     let hasNewAlert = false;
     for (const item of unacknowledgedAlerts) {
       const stage = computeAlertStage(item.sla_due_at, item.status, nowMs);
       if (!stage) continue;
-      const key = `${item.id}:${item.sla_due_at}:${stage}`;
+      const key = `${item.id}:${todayStr}:${item.sla_due_at}:${stage}`;
       if (!seenAlertKeysRef.current.has(key)) {
         seenAlertKeysRef.current.add(key);
         hasNewAlert = true;
@@ -399,12 +443,16 @@ export default function App() {
 
   const handleAcknowledgeOne = async (item: CaseItem, note = '') => {
     if (!currentUser) return;
-    await acknowledgeCaseForUser(item, currentUser, note, Date.now());
+    const ackNow = Date.now();
+    await acknowledgeCaseForUser(item, currentUser, note, ackNow);
+    setNowMs(ackNow);
   };
 
   const handleAcknowledgeAll = async (items: CaseItem[]) => {
     if (!currentUser) return;
-    await acknowledgeCasesBulkForUser(items, currentUser, Date.now());
+    const ackNow = Date.now();
+    await acknowledgeCasesBulkForUser(items, currentUser, ackNow);
+    setNowMs(ackNow);
     setAlertModalOpen(false);
   };
 

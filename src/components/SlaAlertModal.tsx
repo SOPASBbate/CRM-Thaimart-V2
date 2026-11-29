@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Bell, Check, Clock, ExternalLink, Volume2, VolumeX, X } from 'lucide-react';
 import { playBellChime, unlockAudio } from '../lib/bell.ts';
 import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
+import { formatActionErrorMessage } from '../lib/firestoreService.ts';
 import { computeAlertStage, formatSlaCountdown, formatThaiDate } from '../lib/sla.ts';
 import type { CaseItem } from '../types.ts';
 
@@ -27,6 +28,7 @@ export const SlaAlertModal: React.FC<SlaAlertModalProps> = ({
   onClose,
 }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [ackError, setAckError] = useState<string | null>(null);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [muted, setMuted] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
@@ -43,6 +45,7 @@ export const SlaAlertModal: React.FC<SlaAlertModalProps> = ({
   useEffect(() => {
     if (open && alerts.length > 0) {
       setMuted(false);
+      setAckError(null);
     }
   }, [open, alerts.length, alertNonce]);
 
@@ -89,6 +92,7 @@ export const SlaAlertModal: React.FC<SlaAlertModalProps> = ({
   };
 
   const handleAckOne = async (item: CaseItem) => {
+    setAckError(null);
     setBusyId(item.id);
     try {
       await onAcknowledgeOne(item, notes[item.id] || '');
@@ -97,16 +101,23 @@ export const SlaAlertModal: React.FC<SlaAlertModalProps> = ({
         delete next[item.id];
         return next;
       });
+    } catch (err) {
+      setAckError(formatActionErrorMessage(err, 'ไม่สามารถบันทึกการรับทราบได้ กรุณาลองใหม่อีกครั้ง'));
     } finally {
       setBusyId(null);
     }
   };
 
   const handleAckAll = async () => {
+    setAckError(null);
     setBusyId('__all__');
     try {
       await onAcknowledgeAll(alerts);
       setNotes({});
+    } catch (err) {
+      setAckError(
+        formatActionErrorMessage(err, 'ไม่สามารถบันทึกการรับทราบทั้งหมดได้ กรุณาลองใหม่อีกครั้ง')
+      );
     } finally {
       setBusyId(null);
     }
@@ -226,7 +237,7 @@ export const SlaAlertModal: React.FC<SlaAlertModalProps> = ({
                 แจ้งเตือน SLA ({alerts.length} รายการ)
               </h2>
               <p className="text-xs text-slate-500">
-                แจ้งเตือนเฉพาะวันที่ครบกำหนดและเกินวัน — หยุดแจ้งเตือนเฉพาะผู้ที่กดรับทราบแล้ว
+                แจ้งเตือนเฉพาะวันที่ครบกำหนดและเกินวัน — หากกดรับทราบแล้วจะไม่แจ้งซ้ำภายในวันนั้น และจะแจ้งเตือนใหม่เมื่อข้ามวันแล้วกรณีเคสยังไม่ปิด
               </p>
             </div>
           </div>
@@ -269,6 +280,15 @@ export const SlaAlertModal: React.FC<SlaAlertModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {ackError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{ackError}</span>
+            </div>
+          )}
           {renderGroup('เกินวันครบกำหนด SLA แล้ว', overdueList, true)}
           {renderGroup('ถึงวันครบกำหนด SLA วันนี้', dueTodayList, false)}
         </div>

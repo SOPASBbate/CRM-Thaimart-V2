@@ -91,6 +91,7 @@ export interface CaseItem {
   sla_state: SlaState;
   alert_stage_required: AlertStage | null;
   my_ack_stages: AlertStage[];
+  my_ack_dates: string[];
   needs_ack: boolean;
   ack_level_required: AlertStage | null;
   last_ack_at: string | null;
@@ -264,3 +265,18 @@ export interface DashboardSummary {
   assignee_stats: AssigneeStat[];
   server_time: string;
 }
+
+export type WebhookEventType = 'escalation' | 'mention' | 'sla_due' | 'sla_overdue';
+
+export interface TeamWebhookConfig {
+  team_id: string;
+  has_webhook: boolean;
+  masked_url: string;
+  enabled: boolean;
+  events: WebhookEventType[];
+  last_status: 'success' | 'error' | null;
+  last_error: string;
+  last_sent_at: string | null;
+  updated_at: string | null;
+}
+
