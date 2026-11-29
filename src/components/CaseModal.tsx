@@ -44,7 +44,7 @@ import {
   deleteInternalNoteDoc,
   fetchInternalNoteEditLogs,
   formatActionErrorMessage,
-  generateCaseId,
+  InternalNoteNotificationError,
   subscribeCaseAckHistory,
   subscribeCaseEscalationLogs,
   subscribeCaseInternalNotes,
@@ -245,11 +245,11 @@ export const CaseModal: React.FC<CaseModalProps> = ({
   const [newDragActive, setNewDragActive] = useState(false);
   const [editDragActive, setEditDragActive] = useState(false);
   const [mediaFallbackIds, setMediaFallbackIds] = useState<Record<string, boolean>>({});
-  const [draftCaseId, setDraftCaseId] = useState('');
   const [caseAttachments, setCaseAttachments] = useState<NoteAttachment[]>([]);
   const [uploadingCaseFiles, setUploadingCaseFiles] = useState(false);
   const [caseUploadProgress, setCaseUploadProgress] = useState(0);
   const [caseDragActive, setCaseDragActive] = useState(false);
+  const adjustSlaRef = useRef(false);
   const [mentionMenu, setMentionMenu] = useState<{
     target: 'new' | 'edit';
     startIndex: number;
@@ -311,7 +311,6 @@ export const CaseModal: React.FC<CaseModalProps> = ({
 
     if (editingCase) {
       const legacyUrl = !editingCase.case_url ? getSafeCaseUrl(editingCase.case_no) : null;
-      setDraftCaseId(editingCase.id);
       setCaseNo(editingCase.case_no);
       setCaseUrl(editingCase.case_url ?? legacyUrl ?? '');
       setIssueSummary(editingCase.issue_summary);
@@ -324,7 +323,6 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       setAssigneeId(editingCase.assignee_id);
       setTeamId(editingCase.team_id);
     } else {
-      setDraftCaseId(generateCaseId());
       setCaseNo('');
       setCaseUrl('');
       setIssueSummary('');
@@ -343,6 +341,10 @@ export const CaseModal: React.FC<CaseModalProps> = ({
   }, [open, editingCaseId, currentUser.uid]);
 
   useEffect(() => {
+    adjustSlaRef.current = adjustSla;
+  }, [adjustSla]);
+
+  useEffect(() => {
     if (!open || editingCaseId) return;
     setTeamId(currentUser.team_id);
     setAssigneeId(currentUser.uid);
@@ -359,19 +361,30 @@ export const CaseModal: React.FC<CaseModalProps> = ({
     return () => unsub();
   }, [open, editingCaseId]);
 
-  // Keep SLA date and assignee synced if updated in real time while modal is open
+  // Keep SLA date synced if updated in real time while modal is open (without clobbering on adjustSla toggle)
   useEffect(() => {
     if (!open || !activeCase) return;
     const latestDue = toLocalDateInput(activeCase.sla_due_at);
     if (latestDue) {
       setSlaDueInput(latestDue);
-      if (!adjustSla) {
+      if (!adjustSlaRef.current) {
         setNoteNewSla(latestDue);
       }
     }
+  }, [open, activeCase?.id, activeCase?.sla_due_at]);
+
+  // Keep assignee/team synced if reassigned remotely while modal is open
+  useEffect(() => {
+    if (!open || !activeCase) return;
     setAssigneeId(activeCase.assignee_id);
     setTeamId(activeCase.team_id);
-  }, [open, activeCase?.sla_due_at, activeCase?.assignee_id, activeCase?.team_id, adjustSla]);
+  }, [open, activeCase?.id, activeCase?.assignee_id, activeCase?.team_id]);
+
+  // Keep status synced if updated externally (e.g., Dashboard quick action or colleague)
+  useEffect(() => {
+    if (!open || !activeCase) return;
+    setStatus(activeCase.status);
+  }, [open, activeCase?.id, activeCase?.status]);
 
   // Subscribe to real-time Internal Notes for the opened case
   useEffect(() => {
@@ -768,11 +781,6 @@ export const CaseModal: React.FC<CaseModalProps> = ({
 
     try {
       if (isNew) {
-        if (uploadingCaseFiles) {
-          setError('กรุณารอให้อัปโหลดไฟล์แนบเสร็จสิ้นก่อนบันทึกเปิดเคส');
-          setSubmitting(false);
-          return;
-        }
         const normalizedDate = toLocalDateInput(slaDueInput);
         if (!/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) {
           setError('กรุณาระบุวันครบกำหนด SLA ให้ถูกต้อง');
@@ -782,12 +790,10 @@ export const CaseModal: React.FC<CaseModalProps> = ({
         await createCaseDoc(
           currentUser,
           {
-            id: draftCaseId || undefined,
             case_no: caseNo,
             case_url: caseUrl,
             issue_summary: issueSummary,
             details,
-            attachments: caseAttachments,
             status,
             sla_due_at: normalizedDate,
           },
@@ -801,6 +807,12 @@ export const CaseModal: React.FC<CaseModalProps> = ({
 
       const selectedTeam = teams.find((t) => t.id === teamId);
       const selectedAssignee = assignableUsers.find((u) => u.uid === assigneeId);
+
+      if (canReassign && !assigneeId) {
+        setError('กรุณาเลือกผู้รับเรื่องที่เปิดใช้งานอยู่ในระบบ');
+        setSubmitting(false);
+        return;
+      }
 
       if (isAdmin) {
         if (uploadingCaseFiles) {
@@ -988,16 +1000,34 @@ export const CaseModal: React.FC<CaseModalProps> = ({
   };
 
   const handleCancelAndClose = () => {
-    if (isNew && draftCaseId && caseAttachments.length > 0) {
+    if (activeCase) {
+      for (const att of newAttachments) {
+        void deleteServerAttachment(activeCase.id, att.id);
+      }
+      if (editingNoteId) {
+        const editedNote = notes.find((n) => n.id === editingNoteId);
+        const origIds = new Set((editedNote?.attachments ?? []).map((a) => a.id));
+        for (const att of editAttachments) {
+          if (!origIds.has(att.id)) {
+            void deleteServerAttachment(activeCase.id, att.id);
+          }
+        }
+      }
+      const savedCaseAttIds = new Set((activeCase.attachments ?? []).map((a) => a.id));
       for (const att of caseAttachments) {
-        void deleteServerAttachment(draftCaseId, att.id);
+        if (!savedCaseAttIds.has(att.id)) {
+          void deleteServerAttachment(activeCase.id, att.id);
+        }
       }
     }
+    setNewAttachments([]);
+    setEditAttachments([]);
+    setEditingNoteId(null);
     onClose();
   };
 
   const uploadFilesForTarget = async (files: FileList | File[], target: 'new' | 'edit' | 'case') => {
-    const uploadCaseId = target === 'case' ? (activeCase?.id ?? draftCaseId) : activeCase?.id;
+    const uploadCaseId = activeCase?.id;
     if (!uploadCaseId) return;
     const selected = Array.from(files);
     if (selected.length === 0) return;
@@ -1114,9 +1144,6 @@ export const CaseModal: React.FC<CaseModalProps> = ({
 
   const handleRemoveCaseAttachment = (attachmentId: string) => {
     setCaseAttachments((prev) => prev.filter((a) => a.id !== attachmentId));
-    if (isNew && draftCaseId) {
-      void deleteServerAttachment(draftCaseId, attachmentId);
-    }
   };
 
   const handleRemoveNewAttachment = (attachmentId: string) => {
@@ -1279,6 +1306,13 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       setMentionMenu(null);
       setMentionActiveIdx(0);
     } catch (err) {
+      if (err instanceof InternalNoteNotificationError || (err as { noteSaved?: boolean })?.noteSaved) {
+        setNewNoteContent('');
+        setNewAttachments([]);
+        setAdjustSla(false);
+        setMentionMenu(null);
+        setMentionActiveIdx(0);
+      }
       setNoteError(formatActionErrorMessage(err, 'ไม่สามารถบันทึก Internal Note ได้'));
     } finally {
       setNoteSubmitting(false);
@@ -1326,6 +1360,11 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       setEditAttachments([]);
       setMentionMenu((prev) => (prev?.target === 'edit' ? null : prev));
     } catch (err) {
+      if (err instanceof InternalNoteNotificationError || (err as { noteSaved?: boolean })?.noteSaved) {
+        setEditingNoteId(null);
+        setEditAttachments([]);
+        setMentionMenu((prev) => (prev?.target === 'edit' ? null : prev));
+      }
       setNoteError(formatActionErrorMessage(err, 'ไม่สามารถแก้ไข Internal Note ได้'));
     } finally {
       setSavingNoteEdit(false);
@@ -1815,7 +1854,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                     )}
                   </div>
 
-                  {canReassign ? (
+                  {canReassign && activeCase ? (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">ทีม / แผนก</label>
@@ -1825,10 +1864,13 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                             const nextTeam = e.target.value;
                             setTeamId(nextTeam);
                             const firstMember = assignableUsers.find((u) => u.team_id === nextTeam);
-                            if (firstMember) setAssigneeId(firstMember.uid);
+                            setAssigneeId(firstMember ? firstMember.uid : '');
                           }}
                           className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                         >
+                          {!teams.some((t) => t.id === teamId) && teamId && (
+                            <option value={teamId}>{activeCase.team_name || teamId}</option>
+                          )}
                           {teams.map((t) => (
                             <option key={t.id} value={t.id}>
                               {t.name}
@@ -1848,6 +1890,14 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                           }}
                           className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                         >
+                          {assigneeId === '' && (
+                            <option value="">-- ทีมนี้ยังไม่มีสมาชิกที่เปิดใช้งาน --</option>
+                          )}
+                          {assigneeId !== '' && !assignableUsers.some((u) => u.uid === assigneeId) && (
+                            <option value={assigneeId}>
+                              {activeCase.assignee_name || assigneeId} (บัญชีเดิม)
+                            </option>
+                          )}
                           {assignableUsers.map((u) => (
                             <option key={u.uid} value={u.uid}>
                               {u.display_name} ({u.team_name})
@@ -2043,23 +2093,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                       </div>
                     </div>
 
-                    <div
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        if (!caseDragActive) setCaseDragActive(true);
-                      }}
-                      onDragLeave={(e) => {
-                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                          setCaseDragActive(false);
-                        }
-                      }}
-                      onDrop={(e) => handleNoteDrop(e, 'case')}
-                      className={`rounded-lg border p-3.5 space-y-3 transition-colors ${
-                        caseDragActive
-                          ? 'border-blue-500 bg-blue-50/60'
-                          : 'border-slate-200 bg-slate-50/70'
-                      }`}
-                    >
+                    {isNew ? (
                       <div>
                         <label htmlFor="case-details" className="block text-sm font-medium text-slate-700 mb-1.5">
                           รายละเอียดเพิ่มเติม / บันทึกเริ่มต้น
@@ -2069,115 +2103,147 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                           rows={3}
                           value={details}
                           onChange={(e) => setDetails(e.target.value)}
-                          onPaste={(e) => handleNotePaste(e, 'case')}
-                          placeholder="บันทึกรายละเอียดเพิ่มเติม ขั้นตอนการตรวจสอบ หรือวางภาพหน้าจอ (Ctrl+V) / ลากไฟล์มาวาง..."
+                          placeholder="บันทึกรายละเอียดเพิ่มเติมหรือขั้นตอนการตรวจสอบ (สามารถแนบภาพและไฟล์เพิ่มเติมได้ที่ Internal Note หลังเปิดเคสแล้ว)"
                           className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                         />
                       </div>
-
-                      <div className="space-y-2.5">
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <input
-                            ref={caseFileInputRef}
-                            type="file"
-                            multiple
-                            accept="image/*,video/*,.png,.jpg,.jpeg,.gif,.webp,.bmp,.avif,.heic,.heif,.mp4,.mov,.m4v,.webm,.ogv,.ogg,.mkv,.avi,.3gp,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,.zip,.rar,.ppt,.pptx"
-                            className="hidden"
-                            onChange={(e) => {
-                              const picked = e.target.files ? Array.from(e.target.files) : [];
-                              e.target.value = '';
-                              if (picked.length > 0) {
-                                void uploadFilesForTarget(picked, 'case');
-                              }
-                            }}
+                    ) : (
+                      <div
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          if (!caseDragActive) setCaseDragActive(true);
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            setCaseDragActive(false);
+                          }
+                        }}
+                        onDrop={(e) => handleNoteDrop(e, 'case')}
+                        className={`rounded-lg border p-3.5 space-y-3 transition-colors ${
+                          caseDragActive
+                            ? 'border-blue-500 bg-blue-50/60'
+                            : 'border-slate-200 bg-slate-50/70'
+                        }`}
+                      >
+                        <div>
+                          <label htmlFor="case-details" className="block text-sm font-medium text-slate-700 mb-1.5">
+                            รายละเอียดเพิ่มเติม / บันทึกเริ่มต้น
+                          </label>
+                          <textarea
+                            id="case-details"
+                            rows={3}
+                            value={details}
+                            onChange={(e) => setDetails(e.target.value)}
+                            onPaste={(e) => handleNotePaste(e, 'case')}
+                            placeholder="บันทึกรายละเอียดเพิ่มเติม ขั้นตอนการตรวจสอบ หรือวางภาพหน้าจอ (Ctrl+V) / ลากไฟล์มาวาง..."
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                           />
-                          <button
-                            type="button"
-                            disabled={
-                              uploadingCaseFiles || caseAttachments.length >= MAX_NOTE_ATTACHMENTS
-                            }
-                            onClick={() => caseFileInputRef.current?.click()}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors cursor-pointer"
-                          >
-                            <Paperclip className="w-3.5 h-3.5 text-blue-700" />
-                            <span>แนบภาพ / วิดีโอ / ไฟล์</span>
-                          </button>
-                          <span className="text-[11px] text-slate-500">
-                            สูงสุด {MAX_NOTE_ATTACHMENTS} ไฟล์ · ไม่เกิน 50 MB/ไฟล์ · วางภาพ Ctrl+V หรือลากวางได้
-                          </span>
                         </div>
 
-                        {uploadingCaseFiles && (
-                          <div className="rounded-lg border border-blue-200 bg-white px-3 py-2 space-y-1">
-                            <div className="flex items-center justify-between text-xs text-blue-800">
-                              <span>กำลังอัปโหลดไฟล์แนบ...</span>
-                              <span className="font-mono tabular-nums">{caseUploadProgress}%</span>
-                            </div>
-                            <div className="h-1.5 w-full rounded-full bg-blue-100 overflow-hidden">
-                              <div
-                                className="h-full bg-blue-600 transition-all duration-150"
-                                style={{ width: `${caseUploadProgress}%` }}
-                              />
-                            </div>
+                        <div className="space-y-2.5">
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <input
+                              ref={caseFileInputRef}
+                              type="file"
+                              multiple
+                              accept="image/*,video/*,.png,.jpg,.jpeg,.gif,.webp,.bmp,.avif,.heic,.heif,.mp4,.mov,.m4v,.webm,.ogv,.ogg,.mkv,.avi,.3gp,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt,.zip,.rar,.ppt,.pptx"
+                              className="hidden"
+                              onChange={(e) => {
+                                const picked = e.target.files ? Array.from(e.target.files) : [];
+                                e.target.value = '';
+                                if (picked.length > 0) {
+                                  void uploadFilesForTarget(picked, 'case');
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              disabled={
+                                uploadingCaseFiles || caseAttachments.length >= MAX_NOTE_ATTACHMENTS
+                              }
+                              onClick={() => caseFileInputRef.current?.click()}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors cursor-pointer"
+                            >
+                              <Paperclip className="w-3.5 h-3.5 text-blue-700" />
+                              <span>แนบภาพ / วิดีโอ / ไฟล์</span>
+                            </button>
+                            <span className="text-[11px] text-slate-500">
+                              สูงสุด {MAX_NOTE_ATTACHMENTS} ไฟล์ · ไม่เกิน 50 MB/ไฟล์ · วางภาพ Ctrl+V หรือลากวางได้
+                            </span>
                           </div>
-                        )}
 
-                        {caseAttachments.length > 0 && (
-                          <div className="space-y-2">
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              {caseAttachments.map((att) => (
+                          {uploadingCaseFiles && (
+                            <div className="rounded-lg border border-blue-200 bg-white px-3 py-2 space-y-1">
+                              <div className="flex items-center justify-between text-xs text-blue-800">
+                                <span>กำลังอัปโหลดไฟล์แนบ...</span>
+                                <span className="font-mono tabular-nums">{caseUploadProgress}%</span>
+                              </div>
+                              <div className="h-1.5 w-full rounded-full bg-blue-100 overflow-hidden">
                                 <div
-                                  key={att.id}
-                                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white p-2"
-                                >
-                                  <div className="flex items-center gap-2.5 min-w-0">
-                                    {att.kind === 'image' ? (
-                                      <button
-                                        type="button"
-                                        onClick={() => setPreviewImage(att)}
-                                        title={`คลิกเพื่อดูภาพ: ${att.name}`}
-                                        className="shrink-0 cursor-pointer"
-                                      >
-                                        <img
-                                          src={att.url}
-                                          alt={att.name}
-                                          className="w-10 h-10 rounded object-cover border border-slate-200"
-                                        />
-                                      </button>
-                                    ) : att.kind === 'video' ? (
-                                      <div className="w-10 h-10 rounded bg-indigo-50 border border-indigo-200 flex items-center justify-center shrink-0">
-                                        <Video className="w-4 h-4 text-indigo-700" />
-                                      </div>
-                                    ) : (
-                                      <div className="w-10 h-10 rounded bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
-                                        <FileText className="w-4 h-4 text-slate-600" />
-                                      </div>
-                                    )}
-                                    <div className="min-w-0">
-                                      <div className="text-xs font-medium text-slate-800 truncate">
-                                        {att.name}
-                                      </div>
-                                      <div className="text-[11px] text-slate-500 font-mono">
-                                        {formatFileSize(att.size_bytes)}
+                                  className="h-full bg-blue-600 transition-all duration-150"
+                                  style={{ width: `${caseUploadProgress}%` }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {caseAttachments.length > 0 && (
+                            <div className="space-y-2">
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {caseAttachments.map((att) => (
+                                  <div
+                                    key={att.id}
+                                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white p-2"
+                                  >
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      {att.kind === 'image' ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => setPreviewImage(att)}
+                                          title={`คลิกเพื่อดูภาพ: ${att.name}`}
+                                          className="shrink-0 cursor-pointer"
+                                        >
+                                          <img
+                                            src={att.url}
+                                            alt={att.name}
+                                            className="w-10 h-10 rounded object-cover border border-slate-200"
+                                          />
+                                        </button>
+                                      ) : att.kind === 'video' ? (
+                                        <div className="w-10 h-10 rounded bg-indigo-50 border border-indigo-200 flex items-center justify-center shrink-0">
+                                          <Video className="w-4 h-4 text-indigo-700" />
+                                        </div>
+                                      ) : (
+                                        <div className="w-10 h-10 rounded bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                                          <FileText className="w-4 h-4 text-slate-600" />
+                                        </div>
+                                      )}
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-medium text-slate-800 truncate">
+                                          {att.name}
+                                        </div>
+                                        <div className="text-[11px] text-slate-500 font-mono">
+                                          {formatFileSize(att.size_bytes)}
+                                        </div>
                                       </div>
                                     </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveCaseAttachment(att.id)}
+                                      title="ลบไฟล์แนบนี้"
+                                      className="rounded p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
+                                    >
+                                      <X className="w-4 h-4" />
+                                    </button>
                                   </div>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRemoveCaseAttachment(att.id)}
-                                    title="ลบไฟล์แนบนี้"
-                                    className="rounded p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
-                                  >
-                                    <X className="w-4 h-4" />
-                                  </button>
-                                </div>
-                              ))}
+                                ))}
+                              </div>
+                              {renderAttachmentGallery(caseAttachments)}
                             </div>
-                            {!isNew && renderAttachmentGallery(caseAttachments)}
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </>
                 ) : (
                   /* Read-only original details for Agent & TL */
@@ -3637,7 +3703,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
             <div className="border-t border-slate-200 pt-4 flex justify-end">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleCancelAndClose}
                 className="rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-4 py-2 text-sm font-medium text-slate-700 transition-colors cursor-pointer"
               >
                 ปิดหน้าต่าง

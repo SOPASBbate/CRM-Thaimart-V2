@@ -41,5 +41,269 @@ assert.match(rulesSource, /mentioned_team_name/);
 assert.match(rulesSource, /isValidAttachmentsList\(data\.attachments\)/);
 assert.match(rulesSource, /request\.auth\.uid in existing\(\)\.mentioned_user_ids/);
 assert.match(rulesSource, /userDoc\(\)\.team_id in existing\(\)\.mentioned_team_ids/);
+assert.doesNotMatch(
+  rulesSource,
+  /allow list:[^;]*mentioned_user_ids is list/,
+  'cases allow list must stay static-query compatible without is list type checks'
+);
+assert.match(rulesSource, /list\.size\(\) == 0 \|\| \(list\.size\(\) >= 1 && isValidId\(list\[0\]\)\)/);
 
-console.log('Verified all Firestore security rule invariants in firestore.rules.');
+// Verify SLA day-rollover & closed-case non-repeat behavior
+import {
+  computeAlertStage,
+  computeClosedCaseRetention,
+  computeLiveSlaState,
+  needsUserAck,
+  toLocalDateInput,
+} from './src/lib/sla.ts';
+import {
+  detectActiveMentionQuery,
+  filterCombinedMentionCandidates,
+  removeMentionTokensFromText,
+  resolveMentionTargetsFromText,
+  splitNoteContentWithMentions,
+} from './src/lib/mentions.ts';
+import { getSafeCaseUrl, resolveCaseLinkDisplay } from './src/lib/caseLink.ts';
+import type { CaseItem, Team, UserPublic } from './src/types.ts';
+
+function makeLocalMs(year: number, month: number, day: number, hour = 10, min = 0): number {
+  return new Date(year, month - 1, day, hour, min, 0, 0).getTime();
+}
+
+const baseCase: CaseItem = {
+  id: 'case_test_1',
+  case_no: 'CASE-001',
+  case_url: 'https://crm.example.com/cases/001',
+  shop_id: '',
+  issue_summary: 'ทดสอบระบบแจ้งเตือน SLA',
+  details: '',
+  status: 'in_progress',
+  team_id: 'line_oa',
+  team_name: 'Line OA',
+  assignee_id: 'u1',
+  assignee_name: 'CRM 1',
+  created_by: 'u1',
+  sla_due_at: '2026-11-29',
+  last_ack_at: null,
+  last_ack_by_name: null,
+  last_ack_level: null,
+  resolved_at: null,
+  mentioned_user_ids: [],
+  mentioned_team_ids: [],
+  created_at: '2026-11-28T09:00:00.000Z',
+  updated_at: '2026-11-28T09:00:00.000Z',
+  sla_state: 'due_today',
+  alert_stage_required: 'due_today',
+  my_ack_stages: [],
+  my_ack_dates: [],
+  needs_ack: true,
+  ack_level_required: 'due_today',
+};
+
+const day1Morning = makeLocalMs(2026, 11, 29, 9, 0);
+const day1Night = makeLocalMs(2026, 11, 29, 23, 59);
+const day2AfterMidnight = makeLocalMs(2026, 11, 30, 0, 1);
+const day3Morning = makeLocalMs(2026, 12, 1, 8, 30);
+
+assert.equal(computeAlertStage('2026-11-29', 'todo', day1Morning), 'due_today');
+assert.equal(computeLiveSlaState('2026-11-29', 'todo', day2AfterMidnight), 'overdue');
+assert.equal(computeAlertStage('2026-11-29', 'done', day2AfterMidnight), null);
+
+// Unacknowledged on due date -> popup required
+assert.equal(needsUserAck(baseCase, day1Morning), true);
+
+// After user acknowledges on 2026-11-29 -> NO repeat within same day even right before midnight
+const ackedDay1Case: CaseItem = {
+  ...baseCase,
+  my_ack_dates: [toLocalDateInput(day1Morning)],
+};
+assert.equal(needsUserAck(ackedDay1Case, day1Morning), false);
+assert.equal(needsUserAck(ackedDay1Case, day1Night), false);
+
+// After crossing to 2026-11-30 while still open -> alerts again!
+assert.equal(needsUserAck(ackedDay1Case, day2AfterMidnight), true);
+
+// After acknowledging on 2026-11-30 -> quiet for rest of 2026-11-30, alerts again on 2026-12-01 if open
+const ackedDay2Case: CaseItem = {
+  ...ackedDay1Case,
+  my_ack_dates: ['2026-11-29', '2026-11-30'],
+};
+assert.equal(needsUserAck(ackedDay2Case, day2AfterMidnight), false);
+assert.equal(needsUserAck(ackedDay2Case, day3Morning), true);
+
+// Closed case ('done') -> NEVER alerts again even across days
+const closedCase: CaseItem = {
+  ...baseCase,
+  status: 'done',
+  my_ack_dates: [],
+};
+assert.equal(needsUserAck(closedCase, day1Morning), false);
+assert.equal(needsUserAck(closedCase, day2AfterMidnight), false);
+assert.equal(needsUserAck(closedCase, day3Morning), false);
+
+// Retention check
+const retentionActive = computeClosedCaseRetention('2026-11-20T00:00:00.000Z', 'done', makeLocalMs(2026, 11, 29, 10, 0));
+assert.ok(retentionActive && !retentionActive.isExpired);
+const retentionExpired = computeClosedCaseRetention('2026-11-01T00:00:00.000Z', 'done', makeLocalMs(2026, 11, 29, 10, 0));
+assert.ok(retentionExpired && retentionExpired.isExpired);
+
+// Verify Unlimited Team & Individual @Mention resolution
+const mockTeams: Team[] = [
+  { id: 'line_oa', name: 'Line OA', description: '', is_archived: false, created_at: '', updated_at: '' },
+  { id: 'call', name: 'Call', description: '', is_archived: false, created_at: '', updated_at: '' },
+  { id: 'email', name: 'Email', description: '', is_archived: false, created_at: '', updated_at: '' },
+  { id: 'social_media', name: 'Social Media', description: '', is_archived: false, created_at: '', updated_at: '' },
+];
+
+const mockUsers: UserPublic[] = Array.from({ length: 15 }, (_, idx) => ({
+  id: `uid_${idx + 1}`,
+  uid: `uid_${idx + 1}`,
+  staff_id: `staff_${idx + 1}`,
+  username: `staff${idx + 1}`,
+  display_name: `พนักงาน ${idx + 1}`,
+  role: idx === 0 ? 'admin' : 'agent',
+  position_id: 'pos_agent',
+  position_name: 'Agent',
+  team_id: mockTeams[idx % mockTeams.length].id,
+  team_name: mockTeams[idx % mockTeams.length].name,
+  is_active: true,
+  created_at: '',
+}));
+
+// Combined candidates include ALL teams + ALL active users except self (no truncation!)
+const allCandidates = filterCombinedMentionCandidates(mockUsers, mockTeams, '', 'uid_1');
+assert.equal(allCandidates.filter((c) => c.kind === 'team').length, 4);
+assert.equal(allCandidates.filter((c) => c.kind === 'user').length, 14);
+
+// Tag all 4 teams + 12 users at once, including Line OA space variants & Thai/English boundaries
+const massiveNote =
+  '@Line OA @Call @email @SocialMedia ' +
+  Array.from({ length: 12 }, (_, idx) => `@พนักงาน ${idx + 2}`).join(' ') +
+  ' test@example.com @พนักงาน 1';
+const resolved = resolveMentionTargetsFromText(massiveNote, mockUsers, mockTeams, 'uid_1');
+assert.equal(resolved.teams.length, 4);
+assert.equal(resolved.users.length, 12);
+assert.equal(resolved.users.some((u) => u.uid === 'uid_1'), false, 'author must be excluded from own mention list');
+
+const mentionPrompt = 'รบกวนช่วยดูเคสนี้หน่อย @Line';
+const queryAtEnd = detectActiveMentionQuery(mentionPrompt, mentionPrompt.length);
+assert.deepEqual(queryAtEnd, {
+  startIndex: mentionPrompt.indexOf('@'),
+  endIndex: mentionPrompt.length,
+  query: 'Line',
+});
+assert.equal(detectActiveMentionQuery('email@domain.com', 16), null);
+
+const segments = splitNoteContentWithMentions('รบกวน @Line OA และ @พนักงาน 2 ตรวจสอบ', mockUsers, mockTeams);
+assert.ok(segments.some((s) => s.team?.id === 'line_oa'));
+assert.ok(segments.some((s) => s.user?.uid === 'uid_2'));
+assert.equal(removeMentionTokensFromText('รบกวน @Line OA ช่วยดู', ['@Line OA']).trim(), 'รบกวน ช่วยดู');
+
+// Verify Case URL safety
+assert.equal(getSafeCaseUrl('https://crm.example.com/case/123'), 'https://crm.example.com/case/123');
+assert.equal(getSafeCaseUrl('javascript:alert(1)'), null);
+assert.equal(getSafeCaseUrl('data:text/html,<h1>x</h1>'), null);
+assert.deepEqual(resolveCaseLinkDisplay('CASE-99', 'https://crm.example.com/case/99'), {
+  label: 'CASE-99',
+  url: 'https://crm.example.com/case/99',
+});
+
+// Verify firestoreService enforces authoritative auth & server profile on critical mutations
+const serviceSource = fs.readFileSync('src/lib/firestoreService.ts', 'utf8');
+assert.match(serviceSource, /createCaseDoc[\s\S]*?const activeUid = auth\.currentUser\?\.uid/);
+assert.match(serviceSource, /updateCaseDoc[\s\S]*?const activeUid = auth\.currentUser\?\.uid/);
+assert.match(serviceSource, /acknowledgeCaseForUser[\s\S]*?const activeUid = auth\.currentUser\?\.uid/);
+assert.match(serviceSource, /acknowledgeCasesBulkForUser[\s\S]*?const activeUid = auth\.currentUser\?\.uid/);
+assert.match(serviceSource, /createInternalNoteDoc[\s\S]*?const activeUid = auth\.currentUser\?\.uid/);
+assert.match(serviceSource, /updateInternalNoteDoc[\s\S]*?const activeUid = auth\.currentUser\?\.uid/);
+
+// Verify regression guards for multi-team @Mention note creation & notifications
+assert.match(rulesSource, /caseData\.assignee_id == request\.auth\.uid/);
+assert.match(rulesSource, /caseData\.created_by == request\.auth\.uid/);
+assert.match(rulesSource, /existing\(\)\.assignee_id == request\.auth\.uid/);
+assert.match(rulesSource, /existing\(\)\.created_by == request\.auth\.uid/);
+const noteNotifRuleMatch = rulesSource.match(/match \/note_notifications\/\{notifId\} \{[\s\S]*?\n      \}/);
+assert.ok(noteNotifRuleMatch, 'note_notifications rule block must exist');
+assert.doesNotMatch(
+  noteNotifRuleMatch[0],
+  /existsAfter\(|getAfter\(/,
+  'note_notifications allow create must not waste rule reads on dead existsAfter/getAfter calls'
+);
+assert.match(serviceSource, /const CHUNK_SIZE = 4;/);
+assert.match(serviceSource, /function mergeCaseMentionIds\(/);
+assert.match(serviceSource, /export class InternalNoteNotificationError/);
+assert.doesNotMatch(serviceSource, /String\(data\.uid \?\? d\.id\)/);
+
+const caseModalSource = fs.readFileSync('src/components/CaseModal.tsx', 'utf8');
+assert.match(caseModalSource, /InternalNoteNotificationError/);
+assert.match(caseModalSource, /\{isNew \? \(\s*<div>[\s\S]*?id="case-details"/, 'New case form must not render attachment uploader');
+assert.match(caseModalSource, /handleCancelAndClose[\s\S]*?deleteServerAttachment/, 'Closing CaseModal must clean up unsaved attachments');
+
+const appSource = fs.readFileSync('src/App.tsx', 'utf8');
+assert.match(appSource, /dispatchTeamWebhook/);
+assert.match(appSource, /dispatchedSlaWebhookKeysRef/);
+
+// Verify webhook dispatch wired in firestoreService and @crmdesk.local non-verified users allowed in isActiveUser
+assert.match(serviceSource, /dispatchTeamWebhook\(/);
+assert.match(
+  rulesSource,
+  /function isActiveUser\(\)\s*\{\s*return isSignedIn\(\) && userDocExists\(\) && userDoc\(\)\.is_active == true;\s*\}/
+);
+assert.match(rulesSource, /Action 1: Admin full case update/);
+assert.match(rulesSource, /Action 2: TL updating status\/SLA\/reassignment/);
+assert.match(rulesSource, /Action 3: Same-team Agent or @mentioned participant/);
+assert.match(rulesSource, /Action 4: Recording SLA acknowledgment metadata/);
+assert.match(rulesSource, /Action 5: Initiating a pending escalation/);
+assert.match(rulesSource, /Action 6: Recipient accepting a pending escalation/);
+assert.match(rulesSource, /Action 7: Recipient rejecting a pending escalation/);
+assert.match(rulesSource, /Action 8: Authorized participant appending @Mention UIDs/);
+
+// Verify regression guards for partial case updates on pre-existing/legacy documents
+assert.match(rulesSource, /function isValidCaseRecordForUpdate\(data, prev, docId\)/);
+assert.match(rulesSource, /allow update: if isActiveUser\(\) && isValidId\(caseId\) &&\s*isValidCaseRecordForUpdate\(incoming\(\), existing\(\), caseId\)/);
+assert.match(rulesSource, /\('team_id' in caseData && caseData\.team_id == userDoc\(\)\.team_id\)/);
+assert.match(rulesSource, /\('assignee_id' in caseData && caseData\.assignee_id == request\.auth\.uid\)/);
+assert.match(rulesSource, /\('created_by' in caseData && caseData\.created_by == request\.auth\.uid\)/);
+assert.match(rulesSource, /list\.size\(\) <= 1000/);
+assert.match(rulesSource, /\(!\('attachments' in data\) \|\| data\.attachments == null \|\| isValidAttachmentsList\(data\.attachments\)\)/);
+
+// Verify resolveLoginIdentifier behavior for synthetic @crmdesk.local and direct emails
+import {
+  formatActionErrorMessage,
+  mergeCaseMentionIds,
+  resolveLoginIdentifier,
+} from './src/lib/firestoreService.ts';
+
+assert.deepEqual(resolveLoginIdentifier('crm1'), {
+  username: 'crm1',
+  authEmail: 'crm1@crmdesk.local',
+});
+assert.deepEqual(resolveLoginIdentifier('tanawin.wat@gmail.com'), {
+  username: 'tanawin.wat',
+  authEmail: 'tanawin.wat@gmail.com',
+});
+assert.throws(() => resolveLoginIdentifier('ab'), /3-32/);
+
+assert.equal(
+  formatActionErrorMessage(
+    new Error('{"error":"Missing or insufficient permissions."}'),
+    'fallback'
+  ),
+  'ไม่มีสิทธิ์ทำรายการนี้ หรือสถานะเคสมีการเปลี่ยนแปลงแล้ว กรุณารีเฟรชและลองใหม่อีกครั้ง'
+);
+
+// Verify mergeCaseMentionIds preserves strict superset invariant and places valid additions first
+const mergedTeams = mergeCaseMentionIds(['', 'existing_team'], undefined, ['call', 'line_oa']);
+assert.equal(mergedTeams.added, true);
+assert.deepEqual(mergedTeams.merged.slice(0, 2), ['call', 'line_oa']);
+assert.ok(mergedTeams.merged.includes(''), 'must preserve existing entries for hasAll check');
+assert.ok(mergedTeams.merged.includes('existing_team'));
+
+const unchangedTeams = mergeCaseMentionIds(['call', 'line_oa'], undefined, ['call']);
+assert.equal(unchangedTeams.added, false);
+
+console.log(
+  'Verified all Firestore rule invariants, partial-update guards, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, and service guards.'
+);
+
+

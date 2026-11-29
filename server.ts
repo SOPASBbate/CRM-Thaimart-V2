@@ -220,14 +220,6 @@ async function verifyFirebaseTokenDetails(
   }
 }
 
-async function verifyFirebaseIdToken(
-  authHeader: string | undefined,
-  firebaseApiKey: string
-): Promise<string | null> {
-  const details = await verifyFirebaseTokenDetails(authHeader, firebaseApiKey);
-  return details?.uid ?? null;
-}
-
 async function fetchActiveStaffProfile(
   tokenInfo: VerifiedFirebaseToken,
   cfg: FirebaseServerConfig
@@ -658,16 +650,35 @@ function resolveWritableDataDir(): string {
   throw new Error('No writable directory found for attachment storage');
 }
 
-async function startServer(): Promise<void> {
+export interface AppServerOptions {
+  dataDir?: string;
+  enableVite?: boolean;
+  firebaseConfigOverride?: FirebaseServerConfig;
+}
+
+export interface CreatedAppServer {
+  app: ReturnType<typeof express>;
+  httpServer: http.Server;
+  db: Database.Database;
+  uploadsDir: string;
+  tmpUploadsDir: string;
+  close: () => Promise<void>;
+}
+
+export async function createAppServer(
+  options: AppServerOptions = {}
+): Promise<CreatedAppServer> {
   const app = express();
   const httpServer = http.createServer(app);
-  const firebaseCfg = loadFirebaseServerConfig();
+  const firebaseCfg = options.firebaseConfigOverride ?? loadFirebaseServerConfig();
   const firebaseApiKey = firebaseCfg.apiKey;
 
   // Persistent local storage for Internal Note attachments (with tmp fallback if .data is read-only)
-  const dataDir = resolveWritableDataDir();
+  const dataDir = options.dataDir ? path.resolve(options.dataDir) : resolveWritableDataDir();
   const uploadsDir = path.resolve(dataDir, 'attachments');
   const tmpUploadsDir = path.resolve(dataDir, 'tmp');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  fs.mkdirSync(tmpUploadsDir, { recursive: true });
 
   const db = new Database(path.join(dataDir, 'attachments.db'));
   db.pragma('journal_mode = WAL');
@@ -771,20 +782,6 @@ async function startServer(): Promise<void> {
     authUid?: string;
     staffUser?: VerifiedStaffUser;
   }
-
-  const requireFirebaseAuth = async (
-    req: AuthenticatedRequest,
-    res: Response,
-    next: NextFunction
-  ): Promise<void> => {
-    const uid = await verifyFirebaseIdToken(req.header('authorization'), firebaseApiKey);
-    if (!uid) {
-      res.status(401).json({ error: 'ไม่มีสิทธิ์อัปโหลดไฟล์ กรุณาเข้าสู่ระบบใหม่' });
-      return;
-    }
-    req.authUid = uid;
-    next();
-  };
 
   const requireActiveStaff = async (
     req: AuthenticatedRequest,
@@ -1060,7 +1057,7 @@ async function startServer(): Promise<void> {
   // 1) Initialize chunked upload (bypasses 32 MB Cloud Run / Nginx proxy limit for videos & large files)
   app.post(
     '/api/attachments/init',
-    requireFirebaseAuth,
+    requireActiveStaff,
     express.json({ limit: '16kb' }),
     (req: AuthenticatedRequest, res) => {
       const uid = req.authUid;
@@ -1133,7 +1130,7 @@ async function startServer(): Promise<void> {
   // 2) Upload individual chunk (<= 2 MB each)
   app.post(
     '/api/attachments/chunk',
-    requireFirebaseAuth,
+    requireActiveStaff,
     express.raw({ limit: '4mb', type: () => true }),
     (req: AuthenticatedRequest, res) => {
       const uid = req.authUid;
@@ -1208,7 +1205,7 @@ async function startServer(): Promise<void> {
   // 3) Finalize chunked upload & persist attachment
   app.post(
     '/api/attachments/complete',
-    requireFirebaseAuth,
+    requireActiveStaff,
     express.json({ limit: '16kb' }),
     (req: AuthenticatedRequest, res) => {
       const uid = req.authUid;
@@ -1317,10 +1314,10 @@ async function startServer(): Promise<void> {
     }
   );
 
-  // Single-shot upload (authenticated via Firebase ID token, ideal for <= 16 MB files)
+  // Single-shot upload (authenticated via Firebase ID token + active staff profile, ideal for <= 16 MB files)
   app.post(
     '/api/attachments',
-    requireFirebaseAuth,
+    requireActiveStaff,
     express.raw({ limit: '24mb', type: () => true }),
     (req: AuthenticatedRequest, res) => {
       const uid = req.authUid;
@@ -1439,35 +1436,38 @@ async function startServer(): Promise<void> {
     res.sendFile(filePath, { dotfiles: 'allow' });
   });
 
-  // Delete attachment (when Admin deletes note or removes attachment)
-  app.delete('/api/attachments/:caseId/:attachmentId', async (req, res) => {
-    const uid = await verifyFirebaseIdToken(req.header('authorization'), firebaseApiKey);
-    if (!uid) {
-      res.status(401).json({ error: 'ไม่มีสิทธิ์ลบไฟล์แนบ' });
-      return;
-    }
-
-    const { caseId, attachmentId } = req.params;
-    if (!VALID_ID_RE.test(caseId) || !VALID_ID_RE.test(attachmentId)) {
-      res.status(400).json({ error: 'รหัสไฟล์แนบไม่ถูกต้อง' });
-      return;
-    }
-
-    const row = getStmt.get(attachmentId, caseId) as AttachmentRow | undefined;
-    if (row) {
-      const filePath = path.resolve(uploadsDir, path.basename(row.storage_filename));
-      if (isConfinedPath(uploadsDir, filePath) && fs.existsSync(filePath)) {
-        try {
-          fs.unlinkSync(filePath);
-        } catch {
-          // ignore disk unlink race
-        }
+  // Delete attachment (when Admin deletes note or removes unsaved/removed attachment)
+  app.delete(
+    '/api/attachments/:caseId/:attachmentId',
+    requireActiveStaff,
+    (req: AuthenticatedRequest, res) => {
+      if (!req.staffUser) {
+        res.status(401).json({ error: 'ไม่มีสิทธิ์ลบไฟล์แนบ' });
+        return;
       }
-      deleteStmt.run(attachmentId, caseId);
-    }
 
-    res.json({ ok: true });
-  });
+      const { caseId, attachmentId } = req.params;
+      if (!VALID_ID_RE.test(caseId) || !VALID_ID_RE.test(attachmentId)) {
+        res.status(400).json({ error: 'รหัสไฟล์แนบไม่ถูกต้อง' });
+        return;
+      }
+
+      const row = getStmt.get(attachmentId, caseId) as AttachmentRow | undefined;
+      if (row) {
+        const filePath = path.resolve(uploadsDir, path.basename(row.storage_filename));
+        if (isConfinedPath(uploadsDir, filePath) && fs.existsSync(filePath)) {
+          try {
+            fs.unlinkSync(filePath);
+          } catch {
+            // ignore disk unlink race
+          }
+        }
+        deleteStmt.run(attachmentId, caseId);
+      }
+
+      res.json({ ok: true });
+    }
+  );
 
   // JSON error handler for /api/* routes (prevents Express HTML error pages on PayloadTooLargeError etc.)
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -1484,7 +1484,8 @@ async function startServer(): Promise<void> {
   });
 
   const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
+  const enableVite = options.enableVite ?? !isProd;
+  if (enableVite) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -1494,7 +1495,7 @@ async function startServer(): Promise<void> {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (isProd) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
@@ -1507,13 +1508,34 @@ async function startServer(): Promise<void> {
     });
   }
 
-  const port = Number(process.env.PORT) || 3000;
-  httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`CRM Desk server listening on http://0.0.0.0:${port}`);
-  });
+  const close = async (): Promise<void> => {
+    clearInterval(cleanupTimer);
+    if (httpServer.listening) {
+      await new Promise<void>((resolve, reject) => {
+        httpServer.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+    db.close();
+  };
+
+  return { app, httpServer, db, uploadsDir, tmpUploadsDir, close };
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution) {
+  createAppServer()
+    .then(({ httpServer }) => {
+      const port = Number(process.env.PORT) || 3000;
+      httpServer.listen(port, '0.0.0.0', () => {
+        console.log(`CRM Desk server listening on http://0.0.0.0:${port}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
+}
+

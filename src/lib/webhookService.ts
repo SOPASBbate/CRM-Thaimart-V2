@@ -107,3 +107,53 @@ export async function deleteAdminTeamWebhook(teamId: string): Promise<void> {
   });
   await parseJsonResponse<{ ok?: boolean }>(resp, 'ไม่สามารถลบ Webhook ได้');
 }
+
+export async function dispatchTeamWebhook(payload: {
+  eventType: WebhookEventType;
+  teamIds: string[];
+  caseId: string;
+  caseNo: string;
+  caseUrl?: string;
+  issueSummary?: string;
+  slaDueAt?: string;
+  actorName?: string;
+  notePreview?: string;
+  extraInfo?: string;
+  dedupKey?: string;
+}): Promise<{ ok: boolean; sent: number }> {
+  const cleanTeams = Array.from(
+    new Set(payload.teamIds.map((t) => t.trim()).filter((t) => t.length > 0))
+  );
+  if (cleanTeams.length === 0) {
+    return { ok: true, sent: 0 };
+  }
+  const user = auth.currentUser;
+  if (!user) {
+    return { ok: false, sent: 0 };
+  }
+  try {
+    const idToken = await user.getIdToken();
+    const resp = await fetch('/api/webhooks/dispatch', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...payload,
+        teamIds: cleanTeams,
+      }),
+    });
+    if (!resp.ok) {
+      return { ok: false, sent: 0 };
+    }
+    const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; sent?: number };
+    return {
+      ok: Boolean(data.ok),
+      sent: typeof data.sent === 'number' ? data.sent : 0,
+    };
+  } catch {
+    return { ok: false, sent: 0 };
+  }
+}
+

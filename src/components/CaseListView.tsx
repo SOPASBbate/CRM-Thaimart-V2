@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -9,6 +9,7 @@ import {
   Search,
 } from 'lucide-react';
 import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
+import { formatActionErrorMessage } from '../lib/firestoreService.ts';
 import {
   computeAlertStage,
   computeClosedCaseRetention,
@@ -59,6 +60,21 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
   onAcknowledgeOne,
 }) => {
   const isAgent = currentUser.role === 'agent';
+  const [busyAckId, setBusyAckId] = useState<string | null>(null);
+  const [ackError, setAckError] = useState<string | null>(null);
+
+  const handleAckClick = async (item: CaseItem) => {
+    if (busyAckId) return;
+    setAckError(null);
+    setBusyAckId(item.id);
+    try {
+      await onAcknowledgeOne(item);
+    } catch (err) {
+      setAckError(formatActionErrorMessage(err, 'ไม่สามารถบันทึกการรับทราบได้'));
+    } finally {
+      setBusyAckId(null);
+    }
+  };
 
   const filtered = cases.filter((c) => {
     if (statusFilter !== 'all' && c.status !== statusFilter) return false;
@@ -82,6 +98,9 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
     return true;
   });
 
+  const hasCrossTeamMention =
+    isAgent && filtered.some((c) => c.team_id !== currentUser.team_id);
+
   return (
     <div className="space-y-5">
       {/* Header Row */}
@@ -90,7 +109,9 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
           <h1 className="text-xl font-semibold text-slate-900">รายการงาน To-Do และติดตามเคส</h1>
           <p className="text-sm text-slate-500 mt-0.5">
             {isAgent
-              ? `แสดงเฉพาะเคสของทีม ${currentUser.team_name} · จำนวน ${filtered.length} รายการ`
+              ? hasCrossTeamMention
+                ? `แสดงเคสทีม ${currentUser.team_name} และเคสที่ถูก @แท็กข้ามทีม · จำนวน ${filtered.length} รายการ`
+                : `แสดงเฉพาะเคสของทีม ${currentUser.team_name} · จำนวน ${filtered.length} รายการ`
               : `แสดงเคสทั้งหมดตามตัวกรอง · จำนวน ${filtered.length} รายการ`}
           </p>
         </div>
@@ -182,6 +203,21 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
       </div>
 
       {/* Case To-Do Table */}
+      {ackError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 flex items-center justify-between gap-2"
+        >
+          <span>{ackError}</span>
+          <button
+            type="button"
+            onClick={() => setAckError(null)}
+            className="text-red-500 hover:text-red-700 font-medium cursor-pointer"
+          >
+            ปิด
+          </button>
+        </div>
+      )}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         {loading && cases.length === 0 ? (
           <div className="p-8 space-y-3">
@@ -280,6 +316,11 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
                       <td className="py-3.5 px-3 whitespace-nowrap">
                         <div className="text-xs font-medium text-slate-900">{item.team_name}</div>
                         <div className="text-xs text-slate-500 mt-0.5">{item.assignee_name}</div>
+                        {isAgent && item.team_id !== currentUser.team_id && (
+                          <div className="text-xs font-medium text-blue-700 mt-0.5">
+                            @แท็กข้ามทีม
+                          </div>
+                        )}
                         {item.pending_escalation_id && (
                           <div className="text-xs font-medium text-amber-700 mt-0.5">
                             รอการตอบรับ Escalate
@@ -328,15 +369,16 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
                           {needsAckNow && (
                             <button
                               type="button"
-                              onClick={() => onAcknowledgeOne(item)}
-                              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-white transition-colors whitespace-nowrap cursor-pointer ${
+                              disabled={busyAckId !== null}
+                              onClick={() => void handleAckClick(item)}
+                              className={`inline-flex items-center gap-1 rounded-lg disabled:opacity-60 px-2.5 py-1.5 text-xs font-medium text-white transition-colors whitespace-nowrap cursor-pointer ${
                                 alertStage === 'overdue'
                                   ? 'bg-red-600 hover:bg-red-700'
                                   : 'bg-amber-600 hover:bg-amber-700'
                               }`}
                             >
                               <Check className="w-3.5 h-3.5" />
-                              <span>รับทราบ</span>
+                              <span>{busyAckId === item.id ? 'กำลังบันทึก...' : 'รับทราบ'}</span>
                             </button>
                           )}
                           <button

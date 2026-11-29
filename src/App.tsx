@@ -57,6 +57,7 @@ import {
   needsUserAck,
   toLocalDateInput,
 } from './lib/sla.ts';
+import { dispatchTeamWebhook } from './lib/webhookService.ts';
 import type {
   CaseEscalation,
   CaseItem,
@@ -111,6 +112,7 @@ export default function App() {
   // Track which alert signatures were already triggered automatically
   const seenAlertKeysRef = useRef<Set<string>>(new Set());
   const seenEscalationKeysRef = useRef<Set<string>>(new Set());
+  const dispatchedSlaWebhookKeysRef = useRef<Set<string>>(new Set());
   const noteNotifsInitializedRef = useRef(false);
   const seenNoteNotifIdsRef = useRef<Set<string>>(new Set());
   const deletingExpiredIdsRef = useRef<Set<string>>(new Set());
@@ -139,6 +141,7 @@ export default function App() {
     setEscalationModalOpen(false);
     seenAlertKeysRef.current.clear();
     seenEscalationKeysRef.current.clear();
+    dispatchedSlaWebhookKeysRef.current.clear();
     noteNotifsInitializedRef.current = false;
     seenNoteNotifIdsRef.current.clear();
     deletingExpiredIdsRef.current.clear();
@@ -163,6 +166,7 @@ export default function App() {
         if (!active) return;
         seenAlertKeysRef.current.clear();
         seenEscalationKeysRef.current.clear();
+        dispatchedSlaWebhookKeysRef.current.clear();
         noteNotifsInitializedRef.current = false;
         seenNoteNotifIdsRef.current.clear();
         setCurrentUser(profile);
@@ -374,6 +378,39 @@ export default function App() {
       setAlertNonce((n) => n + 1);
     }
   }, [currentUser, unacknowledgedAlerts, nowMs]);
+
+  // Dispatch daily server-deduped SLA webhook alerts for open cases reaching due_today or overdue
+  useEffect(() => {
+    if (!currentUser || cases.length === 0) return;
+    const todayStr = toLocalDateInput(nowMs);
+    if (!todayStr) return;
+
+    for (const item of cases) {
+      if (item.status === 'done') continue;
+      const stage = computeAlertStage(item.sla_due_at, item.status, nowMs);
+      if (stage !== 'due_today' && stage !== 'overdue') continue;
+      const dedupKey = `sla:${item.id}:${todayStr}:${stage}`;
+      if (dispatchedSlaWebhookKeysRef.current.has(dedupKey)) continue;
+      dispatchedSlaWebhookKeysRef.current.add(dedupKey);
+
+      const targetTeams = Array.from(
+        new Set([item.team_id, ...(item.mentioned_team_ids ?? [])].filter(Boolean))
+      );
+      if (targetTeams.length === 0) continue;
+
+      void dispatchTeamWebhook({
+        eventType: stage === 'overdue' ? 'sla_overdue' : 'sla_due',
+        teamIds: targetTeams,
+        caseId: item.id,
+        caseNo: item.case_no.slice(0, 200),
+        caseUrl: item.case_url ?? '',
+        issueSummary: item.issue_summary.slice(0, 300),
+        slaDueAt: toLocalDateInput(item.sla_due_at) || item.sla_due_at,
+        actorName: item.assignee_name || currentUser.display_name,
+        dedupKey,
+      });
+    }
+  }, [currentUser, cases, nowMs]);
 
   // Repeat alert every 30 seconds for users who have NOT clicked acknowledge yet
   useEffect(() => {

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,6 +9,7 @@ import {
   Plus,
 } from 'lucide-react';
 import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
+import { formatActionErrorMessage } from '../lib/firestoreService.ts';
 import {
   computeLiveSlaState,
   formatSlaCountdown,
@@ -48,6 +49,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onGoToCases,
 }) => {
   const isAgent = currentUser.role === 'agent';
+  const [busyCaseId, setBusyCaseId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const handleQuickStatusClick = async (item: CaseItem, nextStatus: CaseStatus) => {
+    if (busyCaseId) return;
+    setActionError(null);
+    setBusyCaseId(item.id);
+    try {
+      await onQuickStatus(item, nextStatus);
+    } catch (err) {
+      setActionError(formatActionErrorMessage(err, 'ไม่สามารถอัปเดตสถานะเคสได้'));
+    } finally {
+      setBusyCaseId(null);
+    }
+  };
 
   if (loading && !summary) {
     return (
@@ -290,6 +306,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </div>
 
+          {actionError && (
+            <div
+              role="alert"
+              className="mx-5 mt-3 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 flex items-center justify-between gap-2"
+            >
+              <span>{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                className="text-red-500 hover:text-red-700 font-medium cursor-pointer"
+              >
+                ปิด
+              </button>
+            </div>
+          )}
+
           {urgentQueue.length === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center p-10 text-center">
               <CheckCircle2 className="w-8 h-8 text-emerald-600 mb-3" />
@@ -371,12 +403,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
+                        disabled={busyCaseId !== null}
                         onClick={() =>
-                          onQuickStatus(item, item.status === 'todo' ? 'in_progress' : 'done')
+                          void handleQuickStatusClick(
+                            item,
+                            item.status === 'todo' ? 'in_progress' : 'done'
+                          )
                         }
-                        className="rounded-lg border border-slate-300 bg-white hover:bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        className="rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-60 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        {item.status === 'todo' ? 'เริ่มดำเนินการ' : 'ปิดเคส'}
+                        {busyCaseId === item.id
+                          ? 'กำลังบันทึก...'
+                          : item.status === 'todo'
+                            ? 'เริ่มดำเนินการ'
+                            : 'ปิดเคส'}
                       </button>
                       <button
                         type="button"
