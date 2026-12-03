@@ -825,6 +825,15 @@ export async function createAppServer(
     res.json({ ok: true, backend: 'firebase', time: new Date().toISOString() });
   });
 
+  // Never serve raw employee CSV asset publicly without authentication
+  app.use((req, res, next) => {
+    if (req.path.includes('_________CRM_LTP_2568_-_2569_d4ba421b')) {
+      res.status(404).send('Not found');
+      return;
+    }
+    next();
+  });
+
   // ==================== ADMIN & TEAM WEBHOOK ROUTES ====================
   app.get('/api/admin/webhooks', requireActiveStaff, requireAdminStaff, (_req, res) => {
     const rows = listWebhooksStmt.all() as TeamWebhookRow[];

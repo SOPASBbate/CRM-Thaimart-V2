@@ -1,12 +1,16 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpDown,
   Check,
   Clock,
+  Copy,
   ExternalLink,
   Paperclip,
   Plus,
+  RotateCcw,
   Search,
+  X,
 } from 'lucide-react';
 import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
 import { formatActionErrorMessage } from '../lib/firestoreService.ts';
@@ -19,8 +23,11 @@ import {
   getSlaLabel,
   getStatusLabel,
   needsUserAck,
+  toLocalDateInput,
 } from '../lib/sla.ts';
 import type { CaseItem, CaseStatus, Team, UserPublic } from '../types.ts';
+
+type CaseSortOrder = 'sla_asc' | 'sla_desc' | 'updated_desc';
 
 interface CaseListViewProps {
   currentUser: UserPublic;
@@ -39,6 +46,7 @@ interface CaseListViewProps {
   onCreateCase: () => void;
   onInspectCase: (item: CaseItem) => void;
   onAcknowledgeOne: (item: CaseItem) => Promise<void>;
+  onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void;
 }
 
 export const CaseListView: React.FC<CaseListViewProps> = ({
@@ -58,10 +66,37 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
   onCreateCase,
   onInspectCase,
   onAcknowledgeOne,
+  onNotify,
 }) => {
   const isAgent = currentUser.role === 'agent';
   const [busyAckId, setBusyAckId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [sortOrder, setSortOrder] = useState<CaseSortOrder>('sla_asc');
   const [ackError, setAckError] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const isEditable =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable;
+
+      if ((event.key === '/' && !isEditable) || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k')) {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      } else if (event.key === 'Escape' && document.activeElement === searchInputRef.current && searchQuery) {
+        event.preventDefault();
+        onSearchChange('');
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onSearchChange, searchQuery]);
 
   const handleAckClick = async (item: CaseItem) => {
     if (busyAckId) return;
@@ -69,6 +104,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
     setBusyAckId(item.id);
     try {
       await onAcknowledgeOne(item);
+      onNotify(`รับทราบสถานะ SLA เคส ${item.case_no} แล้ว`, 'success');
     } catch (err) {
       setAckError(formatActionErrorMessage(err, 'ไม่สามารถบันทึกการรับทราบได้'));
     } finally {
@@ -76,27 +112,64 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
     }
   };
 
-  const filtered = cases.filter((c) => {
-    if (statusFilter !== 'all' && c.status !== statusFilter) return false;
-    if (!isAgent && teamFilter !== null && c.team_id !== teamFilter) return false;
-    const liveSla = computeLiveSlaState(c.sla_due_at, c.status, nowMs);
-    if (slaFilter === 'alert' && liveSla !== 'overdue' && liveSla !== 'due_today') return false;
-    if (slaFilter !== 'all' && slaFilter !== 'alert' && liveSla !== slaFilter) return false;
-
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      const hit =
-        c.case_no.toLowerCase().includes(q) ||
-        (c.case_url ?? '').toLowerCase().includes(q) ||
-        c.shop_id.toLowerCase().includes(q) ||
-        c.issue_summary.toLowerCase().includes(q) ||
-        c.details.toLowerCase().includes(q) ||
-        c.assignee_name.toLowerCase().includes(q) ||
-        c.team_name.toLowerCase().includes(q);
-      if (!hit) return false;
+  const handleCopyCaseNo = async (id: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(label);
+      setCopiedId(id);
+      onNotify(`คัดลอกเลขเคส ${label} แล้ว`, 'success');
+      window.setTimeout(() => {
+        setCopiedId((prev) => (prev === id ? null : prev));
+      }, 1500);
+    } catch {
+      onNotify('ไม่สามารถคัดลอกเลขเคสได้', 'error');
     }
-    return true;
-  });
+  };
+
+  const filtered = cases
+    .filter((c) => {
+      if (statusFilter !== 'all' && c.status !== statusFilter) return false;
+      if (!isAgent && teamFilter !== null && c.team_id !== teamFilter) return false;
+      const liveSla = computeLiveSlaState(c.sla_due_at, c.status, nowMs);
+      if (slaFilter === 'alert' && liveSla !== 'overdue' && liveSla !== 'due_today') return false;
+      if (slaFilter !== 'all' && slaFilter !== 'alert' && liveSla !== slaFilter) return false;
+
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        const hit =
+          c.case_no.toLowerCase().includes(q) ||
+          (c.case_url ?? '').toLowerCase().includes(q) ||
+          c.shop_id.toLowerCase().includes(q) ||
+          c.issue_summary.toLowerCase().includes(q) ||
+          c.details.toLowerCase().includes(q) ||
+          c.assignee_name.toLowerCase().includes(q) ||
+          c.team_name.toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (sortOrder === 'sla_desc') {
+        return toLocalDateInput(b.sla_due_at).localeCompare(toLocalDateInput(a.sla_due_at));
+      }
+      if (sortOrder === 'updated_desc') {
+        return (b.updated_at || '').localeCompare(a.updated_at || '');
+      }
+      return toLocalDateInput(a.sla_due_at).localeCompare(toLocalDateInput(b.sla_due_at));
+    });
+
+  const hasActiveFilters =
+    statusFilter !== 'all' ||
+    slaFilter !== 'all' ||
+    (!isAgent && teamFilter !== null) ||
+    searchQuery.trim() !== '';
+
+  const resetAllFilters = () => {
+    onStatusFilterChange('all');
+    onSlaFilterChange('all');
+    onTeamFilterChange(null);
+    onSearchChange('');
+    setSortOrder('sla_asc');
+  };
 
   const hasCrossTeamMention =
     isAgent && filtered.some((c) => c.team_id !== currentUser.team_id);
@@ -106,8 +179,10 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
       {/* Header Row */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold text-slate-900">รายการงาน To-Do และติดตามเคส</h1>
-          <p className="text-sm text-slate-500 mt-0.5">
+          <h1 className="text-xl font-semibold text-slate-900 tracking-tight text-balance">
+            รายการงาน To-Do และติดตามเคส
+          </h1>
+          <p className="text-sm text-slate-500 mt-0.5 tabular-nums">
             {isAgent
               ? hasCrossTeamMention
                 ? `แสดงเคสทีม ${currentUser.team_name} และเคสที่ถูก @แท็กข้ามทีม · จำนวน ${filtered.length} รายการ`
@@ -119,7 +194,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
         <button
           type="button"
           onClick={onCreateCase}
-          className="inline-flex items-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="crm-btn-interactive inline-flex items-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Plus className="w-4 h-4 shrink-0" />
           <span>เปิดเคสใหม่</span>
@@ -127,8 +202,8 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
       </div>
 
       {/* Filter & Search Toolbar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="bg-white border border-slate-200 crm-surface-card rounded-xl p-4 space-y-3">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           {/* Segmented Status Tabs */}
           <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
             {(
@@ -143,9 +218,9 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => onStatusFilterChange(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                   statusFilter === tab.id
-                    ? 'bg-white text-slate-900 shadow-sm'
+                    ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -154,7 +229,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
             ))}
           </div>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1 lg:max-w-xl justify-end">
+          <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 flex-1 justify-end">
             <select
               aria-label="กรองตามสถานะ SLA"
               value={slaFilter}
@@ -188,16 +263,59 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
               </select>
             )}
 
-            <div className="relative flex-1 min-w-[200px]">
+            <div className="relative inline-flex items-center">
+              <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 absolute left-3 pointer-events-none" />
+              <select
+                aria-label="เรียงลำดับรายการเคส"
+                value={sortOrder}
+                onChange={(e) => setSortOrder(e.target.value as CaseSortOrder)}
+                className="w-full sm:w-auto rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-2 text-xs font-medium text-slate-700 focus:border-blue-600 focus:outline-none"
+              >
+                <option value="sla_asc">SLA ใกล้กำหนดก่อน</option>
+                <option value="sla_desc">SLA ล่าสุดก่อน</option>
+                <option value="updated_desc">อัปเดตล่าสุด</option>
+              </select>
+            </div>
+
+            <div className="relative flex-1 min-w-[210px] sm:max-w-xs">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
-                type="search"
+                ref={searchInputRef}
+                type="text"
                 value={searchQuery}
                 onChange={(e) => onSearchChange(e.target.value)}
-                placeholder="ค้นหาเลขเคส, ลิงก์เคส, ปัญหา, ผู้รับเรื่อง..."
-                className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
+                placeholder="ค้นหาเลขเคส, ลิงก์เคส, ปัญหา..."
+                className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-14 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none"
               />
+              {searchQuery ? (
+                <button
+                  type="button"
+                  onClick={() => onSearchChange('')}
+                  aria-label="ล้างคำค้นหา"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="hidden sm:inline-block absolute right-2.5 top-1/2 -translate-y-1/2 font-mono text-[10px] text-slate-400 pointer-events-none"
+                >
+                  ⌘K
+                </span>
+              )}
             </div>
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetAllFilters}
+                className="crm-btn-interactive inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-3 py-2 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                <span>ล้างตัวกรอง</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -218,7 +336,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
           </button>
         </div>
       )}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div className="bg-white border border-slate-200 crm-surface-card rounded-xl overflow-hidden">
         {loading && cases.length === 0 ? (
           <div className="p-8 space-y-3">
             {[1, 2, 3, 4].map((i) => (
@@ -231,17 +349,29 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
             <p className="text-xs text-slate-500 mt-1">
               ลองปรับเปลี่ยนตัวกรองสถานะ หรือสร้างเคสใหม่เพื่อเริ่มติดตามงาน To-Do
             </p>
-            <button
-              type="button"
-              onClick={onCreateCase}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-xs font-medium text-white transition-colors cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>เปิดเคสใหม่</span>
-            </button>
+            <div className="mt-4 flex items-center justify-center gap-2.5">
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-4 py-2 text-xs font-medium text-slate-700 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>ล้างตัวกรอง</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onCreateCase}
+                className="crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-xs font-medium text-white cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>เปิดเคสใหม่</span>
+              </button>
+            </div>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto crm-scrollbar">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
@@ -267,24 +397,46 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
                   const caseLink = resolveCaseLinkDisplay(item.case_no, item.case_url);
 
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/80 transition-colors align-top">
+                    <tr
+                      key={item.id}
+                      className={`transition-colors align-top ${
+                        liveSla === 'overdue'
+                          ? 'bg-red-50/30 hover:bg-red-50/55'
+                          : 'hover:bg-slate-50/90'
+                      }`}
+                    >
                       <td className="py-3.5 pl-5 pr-3 whitespace-nowrap">
-                        {caseLink.url ? (
-                          <a
-                            href={caseLink.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title="คลิกเพื่อเปิดลิงก์เคส"
-                            className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-blue-700 hover:text-blue-900 hover:underline tabular-nums"
+                        <div className="inline-flex items-center gap-1">
+                          {caseLink.url ? (
+                            <a
+                              href={caseLink.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="คลิกเพื่อเปิดลิงก์เคส"
+                              className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-blue-700 hover:text-blue-900 hover:underline tabular-nums"
+                            >
+                              <span>{caseLink.label}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          ) : (
+                            <div className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                              {caseLink.label}
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyCaseNo(item.id, caseLink.label)}
+                            title="คัดลอกเลขเคส"
+                            aria-label={`คัดลอกเลขเคส ${caseLink.label}`}
+                            className="p-0.5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
                           >
-                            <span>{caseLink.label}</span>
-                            <ExternalLink className="w-3 h-3 shrink-0" />
-                          </a>
-                        ) : (
-                          <div className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
-                            {caseLink.label}
-                          </div>
-                        )}
+                            {copiedId === item.id ? (
+                              <Check className="w-3 h-3 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                          </button>
+                        </div>
                         <div className="text-xs text-slate-500 mt-1">
                           {getStatusLabel(item.status)}
                         </div>
@@ -371,7 +523,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
                               type="button"
                               disabled={busyAckId !== null}
                               onClick={() => void handleAckClick(item)}
-                              className={`inline-flex items-center gap-1 rounded-lg disabled:opacity-60 px-2.5 py-1.5 text-xs font-medium text-white transition-colors whitespace-nowrap cursor-pointer ${
+                              className={`crm-btn-interactive inline-flex items-center gap-1 rounded-lg disabled:opacity-60 px-2.5 py-1.5 text-xs font-medium text-white whitespace-nowrap cursor-pointer ${
                                 alertStage === 'overdue'
                                   ? 'bg-red-600 hover:bg-red-700'
                                   : 'bg-amber-600 hover:bg-amber-700'
@@ -384,7 +536,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onInspectCase(item)}
-                            className="rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors whitespace-nowrap cursor-pointer"
+                            className="crm-btn-interactive rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap cursor-pointer"
                           >
                             {currentUser.role === 'admin'
                               ? 'ตรวจสอบ / แก้ไข'

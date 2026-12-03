@@ -153,6 +153,12 @@ try {
     assert.equal(r.status, 401, `${method} ${endpoint} must reject unauthenticated calls with 401`);
   }
 
+  // Raw employee CSV asset must never be exposed directly without auth
+  const rawCsvAttempt = await originalFetch(
+    `${baseUrl}/assets/aistudio/_________CRM_LTP_2568_-_2569_d4ba421b`
+  );
+  assert.equal(rawCsvAttempt.status, 404);
+
   // 3. Disabled staff MUST be blocked (403)
   const disabledUpload = await originalFetch(`${baseUrl}/api/attachments`, {
     method: 'POST',

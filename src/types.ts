@@ -279,4 +279,3 @@ export interface TeamWebhookConfig {
   last_sent_at: string | null;
   updated_at: string | null;
 }
-

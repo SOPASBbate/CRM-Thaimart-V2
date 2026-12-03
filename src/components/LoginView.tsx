@@ -86,9 +86,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+    <div className="min-h-screen crm-canvas-bg flex flex-col lg:flex-row">
       {/* Left Brand & Operations Context Panel */}
-      <div className="lg:w-5/12 bg-slate-900 text-slate-100 p-8 lg:p-14 flex flex-col justify-between">
+      <div className="lg:w-5/12 crm-login-hero-bg text-slate-100 p-8 lg:p-14 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-slate-800">
         <div>
           <div className="flex items-center gap-3">
             <BrandLogo size="lg" />
@@ -138,7 +138,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
       {/* Right Authentication Panel */}
       <div className="flex-1 flex items-center justify-center p-6 sm:p-12">
-        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-8 space-y-6">
+        <div className="w-full max-w-md bg-white border border-slate-200 crm-surface-card crm-view-enter rounded-xl p-8 space-y-6">
           {checkingAuth || checkingBootstrap ? (
             <div className="space-y-4 py-8">
               <div className="h-6 bg-slate-100 rounded w-1/2 animate-pulse" />
@@ -283,7 +283,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     <button
                       type="submit"
                       disabled={submitting}
-                      className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 px-4 py-2.5 text-sm font-medium text-white transition-colors cursor-pointer"
+                      className="w-full crm-btn-interactive inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 px-4 py-2.5 text-sm font-medium text-white cursor-pointer"
                     >
                       <ShieldCheck className="w-4 h-4 shrink-0" />
                       <span>{submitting ? 'กำลังสร้างบัญชี Admin...' : 'สร้างบัญชี Admin และเข้าสู่ระบบ'}</span>
@@ -372,7 +372,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     <button
                       type="submit"
                       disabled={submitting}
-                      className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 px-4 py-2.5 text-sm font-medium text-white transition-colors cursor-pointer"
+                      className="w-full crm-btn-interactive inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 px-4 py-2.5 text-sm font-medium text-white cursor-pointer"
                     >
                       <LogIn className="w-4 h-4 shrink-0" />
                       <span>{submitting ? 'กำลังเข้าสู่ระบบ...' : 'เข้าสู่ระบบ'}</span>

@@ -6,18 +6,181 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+:root {
+  --crm-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --crm-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.02);
+  --crm-shadow-lift: 0 10px 24px -10px rgba(15, 23, 42, 0.14), 0 2px 6px -2px rgba(15, 23, 42, 0.06);
+  --crm-shadow-toast: 0 14px 32px -12px rgba(15, 23, 42, 0.25), 0 4px 10px -4px rgba(15, 23, 42, 0.1);
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    scroll-behavior: smooth;
   }
 
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
   }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Subtle architectural grid canvas for workspace & login panels */
+.crm-canvas-bg {
+  background-color: #f8fafc;
+  background-image:
+    radial-gradient(at 88% 0%, rgba(37, 99, 235, 0.045) 0px, transparent 48%),
+    radial-gradient(at 12% 100%, rgba(15, 23, 42, 0.035) 0px, transparent 45%);
+}
+
+.crm-login-hero-bg {
+  background-color: #0f172a;
+  background-image:
+    radial-gradient(circle at 18% 18%, rgba(37, 99, 235, 0.28) 0%, transparent 46%),
+    radial-gradient(circle at 85% 88%, rgba(14, 165, 233, 0.16) 0%, transparent 42%),
+    linear-gradient(to right, rgba(148, 163, 184, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.05) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
+}
+
+/* Single-elevation surface cards & interactive KPI cards */
+.crm-surface-card {
+  box-shadow: var(--crm-shadow-card);
+  transition: border-color 160ms var(--crm-ease), box-shadow 160ms var(--crm-ease);
+}
+
+.crm-kpi-card {
+  box-shadow: var(--crm-shadow-card);
+  transition:
+    transform 160ms var(--crm-ease),
+    box-shadow 160ms var(--crm-ease),
+    border-color 160ms var(--crm-ease),
+    background-color 160ms var(--crm-ease);
+}
+
+.crm-kpi-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--crm-shadow-lift);
+}
+
+.crm-kpi-card:active {
+  transform: translateY(0);
+}
+
+.crm-btn-interactive {
+  transition:
+    transform 140ms var(--crm-ease),
+    background-color 140ms var(--crm-ease),
+    border-color 140ms var(--crm-ease),
+    color 140ms var(--crm-ease),
+    box-shadow 140ms var(--crm-ease);
+}
+
+.crm-btn-interactive:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* Glassmorphic sticky header */
+.crm-glass-header {
+  background-color: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+/* Subtle SLA health ratio bar */
+.crm-sla-bar-segment {
+  transition: width 360ms var(--crm-ease), opacity 180ms var(--crm-ease);
+}
+
+/* Smooth view & toast entrance animations (compositor-only) */
+@keyframes crmFadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes crmToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.crm-view-enter {
+  animation: crmFadeSlideUp 200ms var(--crm-ease) both;
+}
+
+.crm-toast-enter {
+  box-shadow: var(--crm-shadow-toast);
+  animation: crmToastIn 180ms var(--crm-ease) both;
+}
+
+/* Crisp custom scrollbars for dense tables and popovers */
+.crm-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+.crm-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.crm-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.crm-scrollbar::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 9999px;
+}
+
+.crm-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .crm-view-enter,
+  .crm-toast-enter {
+    animation: none;
+  }
+
+  .crm-kpi-card,
+  .crm-btn-interactive,
+  .crm-surface-card,
+  .crm-sla-bar-segment {
+    transition: none;
+  }
+
+  .crm-kpi-card:hover,
+  .crm-btn-interactive:active:not(:disabled) {
+    transform: none;
+  }
 }
