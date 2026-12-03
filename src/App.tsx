@@ -106,7 +106,7 @@ export default function App() {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Case filters
-  const [statusFilter, setStatusFilter] = useState<'all' | CaseStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'open' | CaseStatus>('all');
   const [slaFilter, setSlaFilter] = useState<'all' | 'alert' | 'overdue' | 'due_today' | 'normal'>('all');
   const [teamFilter, setTeamFilter] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -156,16 +156,28 @@ export default function App() {
       // Ignore signout errors
     }
     setCurrentUser(null);
+    setAuthError(null);
     setRawCases([]);
     setMyCaseAcks([]);
     setIncomingEscalations([]);
     setRejectedEscalations([]);
     setNoteNotifications([]);
     setFaqs([]);
+    setFaqCategories([]);
     setTeams([]);
     setPositions([]);
     setActiveUsers([]);
     setStaffList([]);
+    setLoadingData(true);
+    setLoadingFaqs(true);
+    setLoadingFaqCategories(true);
+    setCaseModalOpen(false);
+    setEditingCase(null);
+    setChangePasswordOpen(false);
+    setStatusFilter('all');
+    setSlaFilter('all');
+    setTeamFilter(null);
+    setSearchQuery('');
     setAlertModalOpen(false);
     setEscalationModalOpen(false);
     seenAlertKeysRef.current.clear();
@@ -266,9 +278,21 @@ export default function App() {
     );
   }, [currentUid]);
 
+  const currentRole = currentUser?.role ?? null;
+  const currentTeamId = currentUser?.team_id ?? null;
+  const listenerUserRef = useRef<UserPublic | null>(null);
+  listenerUserRef.current = currentUser;
+
+  useEffect(() => {
+    if (currentRole && currentRole !== 'admin' && activeView === 'admin') {
+      setActiveView('dashboard');
+    }
+  }, [currentRole, activeView]);
+
   // Attach Firestore real-time listeners only after auth is ready and user profile is resolved
   useEffect(() => {
-    if (!currentUser) return;
+    const subscribedUser = listenerUserRef.current;
+    if (!currentUid || !currentRole || !currentTeamId || !subscribedUser) return;
 
     setLoadingData(true);
     const unsubs: (() => void)[] = [];
@@ -279,14 +303,14 @@ export default function App() {
     unsubs.push(subscribeTeams(setTeams, onErr));
     unsubs.push(subscribePositions(setPositions, onErr));
     unsubs.push(subscribeActiveUsers(setActiveUsers, onErr));
-    unsubs.push(subscribeMyCaseAcks(currentUser.uid, setMyCaseAcks, onErr));
-    unsubs.push(subscribeIncomingEscalations(currentUser.uid, setIncomingEscalations, onErr));
+    unsubs.push(subscribeMyCaseAcks(currentUid, setMyCaseAcks, onErr));
+    unsubs.push(subscribeIncomingEscalations(currentUid, setIncomingEscalations, onErr));
     unsubs.push(
-      subscribeRejectedOutgoingEscalations(currentUser.uid, setRejectedEscalations, onErr)
+      subscribeRejectedOutgoingEscalations(currentUid, setRejectedEscalations, onErr)
     );
     unsubs.push(
       subscribeMyNoteNotifications(
-        currentUser.uid,
+        currentUid,
         (items) => {
           setNoteNotifications(items);
           if (!noteNotifsInitializedRef.current) {
@@ -316,7 +340,7 @@ export default function App() {
     );
     unsubs.push(
       subscribeRawCases(
-        currentUser,
+        subscribedUser,
         (docs) => {
           setRawCases(docs);
           setLoadingData(false);
@@ -325,14 +349,14 @@ export default function App() {
       )
     );
 
-    if (currentUser.role === 'admin') {
+    if (currentRole === 'admin') {
       unsubs.push(subscribeStaffDirectory(setStaffList, onErr));
     }
 
     setLoadingFaqs(true);
     unsubs.push(
       subscribeFaqs(
-        currentUser,
+        subscribedUser,
         (items) => {
           setFaqs(items);
           setLoadingFaqs(false);
@@ -360,7 +384,7 @@ export default function App() {
       unsubs.forEach((u) => u());
       clearInterval(ticker);
     };
-  }, [currentUser]);
+  }, [currentUid, currentRole, currentTeamId]);
 
   // Enrich cases with live SLA & per-user ack states
   const cases = useMemo(() => {

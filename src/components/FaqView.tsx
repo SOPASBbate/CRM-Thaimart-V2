@@ -39,6 +39,7 @@ import {
   toggleFaqPinDoc,
   updateFaqDoc,
 } from '../lib/firestoreService.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { formatThaiDate } from '../lib/sla.ts';
 import type {
   FaqAiAssistResponse,
@@ -408,8 +409,8 @@ export const FaqView: React.FC<FaqViewProps> = ({
   };
 
   const handleCopyText = async (text: string, source: { faqId?: string; isAi?: boolean }) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
       if (source.faqId) {
         setCopiedFaqId(source.faqId);
         window.setTimeout(() => {
@@ -421,7 +422,7 @@ export const FaqView: React.FC<FaqViewProps> = ({
         window.setTimeout(() => setCopiedAiReply(false), 1600);
       }
       onNotify('คัดลอกคำตอบสำหรับส่งลูกค้าแล้ว', 'success');
-    } catch {
+    } else {
       onNotify('ไม่สามารถคัดลอกอัตโนมัติได้ กรุณาคัดลอกข้อความด้วยตนเอง', 'error');
     }
   };
@@ -1002,10 +1003,16 @@ export const FaqView: React.FC<FaqViewProps> = ({
                 </p>
               </div>
 
+              {activeFaqs.length === 0 && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900">
+                  คลัง FAQ ยังไม่มีข้อมูล — AI ยังช่วยร่างคำตอบเบื้องต้นให้ได้ โดยจะติดป้ายเตือนให้ตรวจสอบอย่างละเอียดก่อนส่งลูกค้า
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="submit"
-                  disabled={aiLoading || activeFaqs.length === 0 || !customerQuery.trim()}
+                  disabled={aiLoading || !customerQuery.trim()}
                   className="crm-btn-interactive flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 px-4 py-2.5 text-xs font-medium text-white whitespace-nowrap cursor-pointer disabled:opacity-50"
                 >
                   {aiLoading ? (
@@ -1020,7 +1027,7 @@ export const FaqView: React.FC<FaqViewProps> = ({
                   <button
                     type="button"
                     onClick={handleShuffleVariation}
-                    disabled={aiLoading || activeFaqs.length === 0}
+                    disabled={aiLoading || (!selectedFaqForAi && !customerQuery.trim())}
                     className="crm-btn-interactive inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-3.5 py-2.5 text-xs font-medium text-slate-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${aiLoading ? 'animate-spin' : ''}`} />

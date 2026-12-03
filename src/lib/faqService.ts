@@ -141,8 +141,8 @@ export async function requestFaqAiAssist(
       key_facts: item.key_facts,
     }));
 
-  if (activeFaqs.length === 0) {
-    throw new Error('ยังไม่มีข้อมูล FAQ ที่เปิดใช้งานในคลัง กรุณาเพิ่มข้อมูล FAQ ก่อนใช้งาน AI');
+  if (payload.mode === 'rephrase' && activeFaqs.length === 0) {
+    throw new Error('ยังไม่มีข้อมูล FAQ ที่เปิดใช้งานในคลัง กรุณาเพิ่มข้อมูล FAQ ก่อนปรับสำนวน');
   }
 
   const idToken = await user.getIdToken();
@@ -153,6 +153,7 @@ export async function requestFaqAiAssist(
   try {
     resp = await fetch('/api/faq/ai-assist', {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         Authorization: `Bearer ${idToken}`,
         'Content-Type': 'application/json',
@@ -177,11 +178,22 @@ export async function requestFaqAiAssist(
     clearTimeout(timeoutId);
   }
 
+  if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+    throw new Error(
+      'เซสชันการเชื่อมต่อกับเซิร์ฟเวอร์หมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บ (Refresh) แล้วลองใหม่อีกครั้ง'
+    );
+  }
+
   const rawText = await resp.text();
   let parsed: Record<string, unknown> = {};
   try {
     parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
   } catch {
+    if (resp.status === 405) {
+      throw new Error(
+        'ไม่สามารถใช้งานผู้ช่วย AI ได้ (HTTP 405) — ปลายทางไม่รองรับคำขอ API ในโหมดนี้ กรุณารีเฟรชหน้าเว็บหรือตรวจสอบว่ากำลังใช้งานผ่านเซิร์ฟเวอร์ Node.js'
+      );
+    }
     const trimmed = rawText.trimStart();
     if (trimmed.startsWith('<')) {
       if (/Starting Server/i.test(rawText)) {
@@ -198,6 +210,11 @@ export async function requestFaqAiAssist(
   }
 
   if (!resp.ok) {
+    if (resp.status === 405 && !(typeof parsed.error === 'string' && parsed.error)) {
+      throw new Error(
+        'ไม่สามารถใช้งานผู้ช่วย AI ได้ (HTTP 405) — ปลายทางไม่รองรับคำขอ API ในโหมดนี้ กรุณารีเฟรชหน้าเว็บหรือตรวจสอบว่ากำลังใช้งานผ่านเซิร์ฟเวอร์ Node.js'
+      );
+    }
     const errMsg =
       typeof parsed.error === 'string' && parsed.error
         ? parsed.error

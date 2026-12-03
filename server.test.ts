@@ -41,6 +41,14 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
+    if (parsed.idToken === 'token-agent-2') {
+      return new Response(
+        JSON.stringify({
+          users: [{ localId: 'uid_agent_2', email: 'crm2@crmdesk.local', emailVerified: false }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     if (parsed.idToken === 'token-disabled') {
       return new Response(
         JSON.stringify({
@@ -60,6 +68,20 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
           role: { stringValue: 'admin' },
           team_id: { stringValue: 'line_oa' },
           display_name: { stringValue: 'Admin One' },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+
+  if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/users/uid_agent_2')) {
+    return new Response(
+      JSON.stringify({
+        fields: {
+          is_active: { booleanValue: true },
+          role: { stringValue: 'agent' },
+          team_id: { stringValue: 'chat_2' },
+          display_name: { stringValue: 'CRM 2' },
         },
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -102,6 +124,9 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   }
 
   if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/admins/uid_agent')) {
+    return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
+  }
+  if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/admins/uid_agent_2')) {
     return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
   }
 
@@ -270,7 +295,17 @@ try {
   assert.equal(chunkedDownload.status, 200);
   assert.equal(await chunkedDownload.text(), 'chunk-part-A-chunk-part-B');
 
-  // Delete attachment
+  // Other agent MUST NOT be able to delete another agent's attachment (403)
+  const otherAgentDelRes = await originalFetch(
+    `${baseUrl}/api/attachments/case_alpha/${uploaded.id}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer token-agent-2' },
+    }
+  );
+  assert.equal(otherAgentDelRes.status, 403);
+
+  // Owner agent can delete their own attachment
   const delRes = await originalFetch(`${baseUrl}/api/attachments/case_alpha/${uploaded.id}`, {
     method: 'DELETE',
     headers: { Authorization: 'Bearer token-agent' },
@@ -278,6 +313,16 @@ try {
   assert.equal(delRes.status, 200);
   const afterDelGet = await originalFetch(`${baseUrl}${uploaded.url}`);
   assert.equal(afterDelGet.status, 404);
+
+  // Admin can delete any agent's attachment
+  const adminDelChunkedRes = await originalFetch(
+    `${baseUrl}/api/attachments/case_alpha/${chunkedAtt.id}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer token-admin' },
+    }
+  );
+  assert.equal(adminDelChunkedRes.status, 200);
 
   // 5. Webhook SSRF protections & Admin config + Dispatch dedup
   const ssrfHttp = await originalFetch(`${baseUrl}/api/admin/webhooks/line_oa`, {
@@ -349,6 +394,28 @@ try {
   const origKey = process.env.GEMINI_API_KEY;
   delete process.env.GEMINI_API_KEY;
   try {
+    // Wrong HTTP method on known /api routes MUST return explicit JSON 405 with Allow header
+    const wrongMethodRes = await originalFetch(`${baseUrl}/api/faq/ai-assist`, {
+      method: 'GET',
+    });
+    assert.equal(wrongMethodRes.status, 405);
+    assert.equal(wrongMethodRes.headers.get('allow'), 'POST');
+    const wrongMethodBody = (await wrongMethodRes.json()) as { error?: string };
+    assert.match(String(wrongMethodBody.error ?? ''), /405|ไม่ได้รับอนุญาต/);
+
+    // Malformed JSON body MUST return structured 400 JSON
+    const malformedJsonRes = await originalFetch(`${baseUrl}/api/faq/ai-assist`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-agent',
+        'Content-Type': 'application/json',
+      },
+      body: '{"badJson": ',
+    });
+    assert.equal(malformedJsonRes.status, 400);
+    const malformedJsonBody = (await malformedJsonRes.json()) as { error?: string };
+    assert.match(String(malformedJsonBody.error ?? ''), /JSON/);
+
     const unknownApiRes = await originalFetch(`${baseUrl}/api/non-existent-route`, {
       method: 'POST',
     });
@@ -398,9 +465,10 @@ try {
     }
   }
 
-  // 9. FAQ AI endpoint works cleanly with injected generator, official channels, unverified flags, and 503->500 mapping
+  // 9. FAQ AI endpoint works cleanly with injected generator, official channels, unverified flags, empty KB, 429 & 503 mapping
   let capturedInput: Record<string, unknown> | null = null;
   let shouldSimulate503 = false;
+  let shouldSimulate429 = false;
   let shouldSimulateOutsideFaq = false;
   const faqMockServer = await createAppServer({
     dataDir: fs.mkdtempSync(path.join(tmpRoot, 'faq-mock-')),
@@ -414,6 +482,13 @@ try {
       if (shouldSimulate503) {
         const err = new Error('This model is currently experiencing high demand. status UNAVAILABLE');
         (err as { status?: number }).status = 503;
+        throw err;
+      }
+      if (shouldSimulate429) {
+        const err = new Error(
+          'Quota exceeded GenerateRequestsPerDayPerProjectPerModel-FreeTier retryDelay: "3660s" RESOURCE_EXHAUSTED'
+        );
+        (err as { status?: number }).status = 429;
         throw err;
       }
       capturedInput = input as unknown as Record<string, unknown>;
@@ -477,12 +552,38 @@ try {
     };
     assert.deepEqual(okJson.matchedFaqIds, ['faq_refund']);
     assert.match(okJson.replyText, /3-5 วันทำการ/);
+    assert.doesNotMatch(okJson.replyText, /ครับ/);
     assert.equal(okJson.hasUnverifiedInfo, false);
     assert.deepEqual(okJson.unverifiedTopics, []);
     assert.equal((capturedInput as { tone?: string } | null)?.tone, 'official_comment');
     assert.equal((capturedInput as { variationSeed?: number } | null)?.variationSeed, 3);
 
     shouldSimulateOutsideFaq = true;
+    // Empty FAQ knowledge base MUST still work in search_and_answer mode and set unverified flag + clean Thai particles
+    const emptyKbRes = await originalFetch(`${mockBaseUrl}/api/faq/ai-assist`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-agent',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mode: 'search_and_answer',
+        customerQuery: 'เปลี่ยนแบตเตอรี่นอกประกันคิดเงินเท่าไร',
+        tone: 'official_comment',
+        variationSeed: 1,
+        faqs: [],
+      }),
+    });
+    assert.equal(emptyKbRes.status, 200);
+    const emptyKbJson = (await emptyKbRes.json()) as {
+      matchedFaqIds: string[];
+      hasUnverifiedInfo: boolean;
+      replyText: string;
+    };
+    assert.deepEqual(emptyKbJson.matchedFaqIds, []);
+    assert.equal(emptyKbJson.hasUnverifiedInfo, true);
+    assert.doesNotMatch(emptyKbJson.replyText, /ครับ/);
+
     const outsideFaqRes = await originalFetch(`${mockBaseUrl}/api/faq/ai-assist`, {
       method: 'POST',
       headers: {
@@ -518,6 +619,26 @@ try {
     assert.equal(outsideJson.unverifiedTopics.length, 1);
     assert.match(outsideJson.missingInfoNote, /FAQ/);
     shouldSimulateOutsideFaq = false;
+
+    shouldSimulate429 = true;
+    const rateLimitRes = await originalFetch(`${mockBaseUrl}/api/faq/ai-assist`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-agent',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mode: 'search_and_answer',
+        customerQuery: 'ยกเลิกแล้วได้เงินคืนกี่วัน',
+        tone: 'official_chat',
+        variationSeed: 1,
+        faqs: [],
+      }),
+    });
+    assert.equal(rateLimitRes.status, 429);
+    const rateLimitBody = (await rateLimitRes.json()) as { error?: string };
+    assert.match(String(rateLimitBody.error ?? ''), /โควตา.*1 ชม\. 1 นาที/);
+    shouldSimulate429 = false;
 
     shouldSimulate503 = true;
     const busyRes = await originalFetch(`${mockBaseUrl}/api/faq/ai-assist`, {

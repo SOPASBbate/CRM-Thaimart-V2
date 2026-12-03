@@ -867,6 +867,23 @@ export async function createAppServer(
     next();
   });
 
+  const faqAiCache = new Map<string, { expiresAt: number; result: FaqAiAssistResult }>();
+  const FAQ_AI_CACHE_TTL_MS = 10 * 60 * 1000;
+  const modelCooldownUntil = new Map<string, number>();
+  const inFlightFaqAi = new Map<string, Promise<FaqAiAssistResult>>();
+
+  const parseRetryDelayMs = (err: unknown): number => {
+    const msg = String((err as { message?: string })?.message ?? '');
+    const match = /retryDelay["':\s]+(\d+)s/i.exec(msg) || /retry in (\d+)s/i.exec(msg);
+    if (match) {
+      const sec = Number(match[1]);
+      if (Number.isFinite(sec) && sec > 0) {
+        return Math.min(sec * 1000, 30 * 60 * 1000);
+      }
+    }
+    return /PerDay/i.test(msg) ? 15 * 60 * 1000 : 60 * 1000;
+  };
+
   // ==================== FAQ AI SMART SEARCH & PARAPHRASE ROUTE ====================
   const generateFaqAiAssist = async (input: FaqAiAssistInput): Promise<FaqAiAssistResult> => {
     if (options.faqAiGenerator) {
@@ -879,6 +896,33 @@ export async function createAppServer(
       (err as { statusCode?: number }).statusCode = 500;
       throw err;
     }
+
+    const cacheKey = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          mode: input.mode,
+          customerQuery: input.customerQuery,
+          selectedFaqId: input.selectedFaqId ?? '',
+          currentDraftText: input.currentDraftText ?? '',
+          tone: input.tone,
+          variationSeed: input.variationSeed,
+          faqs: input.faqs,
+        })
+      )
+      .digest('hex');
+
+    const cached = faqAiCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.result;
+    }
+
+    const existingInFlight = inFlightFaqAi.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const runGeneration = async (): Promise<FaqAiAssistResult> => {
 
     const ai = new GoogleGenAI({
       apiKey,
@@ -949,6 +993,7 @@ export async function createAppServer(
         .slice(0, 25);
     }
 
+    const hasFaqKnowledge = faqsForContext.length > 0;
     const knowledgeBaseJson = JSON.stringify(
       faqsForContext.map((item) => ({
         id: item.id,
@@ -976,15 +1021,18 @@ export async function createAppServer(
       input.currentDraftText
         ? `ร่างเดิม (ให้ปรับคำใหม่ไม่ให้ซ้ำ): ${input.currentDraftText}`
         : '',
-      `คลัง FAQ JSON: ${knowledgeBaseJson}`,
+      hasFaqKnowledge
+        ? `คลัง FAQ JSON: ${knowledgeBaseJson}`
+        : 'คลัง FAQ JSON: [] (ยังไม่มีข้อมูลในคลัง FAQ ให้ช่วยร่างคำตอบเบื้องต้นอย่างสุภาพพร้อมตั้งค่า hasUnverifiedInfo = true และระบุประเด็นที่ต้องตรวจสอบ)',
     ]
       .filter(Boolean)
       .join('\n');
 
-    const isTransientGeminiError = (err: unknown): boolean => {
+    const isRetryableTransientError = (err: unknown): boolean => {
       const e = err as { status?: number; statusCode?: number; message?: string };
       const code = e.statusCode ?? e.status;
-      if (code === 429 || code === 500 || code === 502 || code === 503 || code === 504) {
+      if (code === 429) return false; // Never hammer the same model on quota limits
+      if (code === 500 || code === 502 || code === 503 || code === 504) {
         return true;
       }
       const msg = String(e.message ?? '').toUpperCase();
@@ -998,70 +1046,114 @@ export async function createAppServer(
       );
     };
 
+    const isFallbackEligibleError = (err: unknown): boolean => {
+      const e = err as { status?: number; statusCode?: number; message?: string };
+      const code = e.statusCode ?? e.status;
+      const msg = String(e.message ?? '').toUpperCase();
+      return (
+        code === 429 ||
+        code === 404 ||
+        code === 503 ||
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        msg.includes('NOT_FOUND') ||
+        msg.includes('UNAVAILABLE') ||
+        msg.includes('HIGH DEMAND')
+      );
+    };
+
+    const responseSchema = {
+      type: Type.OBJECT,
+      properties: {
+        matchedFaqIds: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'รายการ id ของ FAQ ที่ตรงกับคำถามลูกค้าจากคลังข้อมูลที่ให้มาเท่านั้น',
+        },
+        replyText: {
+          type: Type.STRING,
+          description: 'คำตอบภาษาไทยที่ปรับสำนวนใหม่ให้พร้อมส่งลูกค้าโดยคงความหมายและข้อมูลสำคัญครบถ้วน',
+        },
+        preservedFacts: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'รายการข้อเท็จจริง ตัวเลข SLA หรือเงื่อนไขสำคัญที่คงไว้ครบถ้วนในคำตอบ',
+        },
+        missingInfoNote: {
+          type: Type.STRING,
+          description:
+            'หมายเหตุเตือน CS ว่าต้องตรวจสอบรายละเอียดส่วนใดก่อนส่งลูกค้ากรณีไม่มีข้อมูลใน FAQ (หากอ้างอิง FAQ ครบให้เป็นสตริงว่าง)',
+        },
+        hasUnverifiedInfo: {
+          type: Type.BOOLEAN,
+          description:
+            'true เมื่อคำตอบมีส่วนที่ไม่มีข้อมูลในคลัง FAQ และ AI ช่วยคิด/ร่างเพิ่มเติมให้ตรวจสอบ, false เมื่ออ้างอิงข้อมูลจาก FAQ ครบถ้วน',
+        },
+        unverifiedTopics: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            'รายการประเด็นหรือข้อความที่ไม่มีในคลัง FAQ และเจ้าหน้าที่ต้องตรวจสอบอย่างละเอียดก่อนส่งลูกค้า',
+        },
+      },
+      required: [
+        'matchedFaqIds',
+        'replyText',
+        'preservedFacts',
+        'missingInfoNote',
+        'hasUnverifiedInfo',
+        'unverifiedTopics',
+      ],
+    };
+
+    const allModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+    const nowMs = Date.now();
+    const availableModels = allModels.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= nowMs);
+    const candidateModels = availableModels.length > 0 ? availableModels : [allModels[allModels.length - 1]];
     let response: Awaited<ReturnType<typeof ai.models.generateContent>> | undefined;
-    const maxAttempts = 3;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            systemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                matchedFaqIds: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: 'รายการ id ของ FAQ ที่ตรงกับคำถามลูกค้าจากคลังข้อมูลที่ให้มาเท่านั้น',
-                },
-                replyText: {
-                  type: Type.STRING,
-                  description: 'คำตอบภาษาไทยที่ปรับสำนวนใหม่ให้พร้อมส่งลูกค้าโดยคงความหมายและข้อมูลสำคัญครบถ้วน',
-                },
-                preservedFacts: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: 'รายการข้อเท็จจริง ตัวเลข SLA หรือเงื่อนไขสำคัญที่คงไว้ครบถ้วนในคำตอบ',
-                },
-                missingInfoNote: {
-                  type: Type.STRING,
-                  description:
-                    'หมายเหตุเตือน CS ว่าต้องตรวจสอบรายละเอียดส่วนใดก่อนส่งลูกค้ากรณีไม่มีข้อมูลใน FAQ (หากอ้างอิง FAQ ครบให้เป็นสตริงว่าง)',
-                },
-                hasUnverifiedInfo: {
-                  type: Type.BOOLEAN,
-                  description:
-                    'true เมื่อคำตอบมีส่วนที่ไม่มีข้อมูลในคลัง FAQ และ AI ช่วยคิด/ร่างเพิ่มเติมให้ตรวจสอบ, false เมื่ออ้างอิงข้อมูลจาก FAQ ครบถ้วน',
-                },
-                unverifiedTopics: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description:
-                    'รายการประเด็นหรือข้อความที่ไม่มีในคลัง FAQ และเจ้าหน้าที่ต้องตรวจสอบอย่างละเอียดก่อนส่งลูกค้า',
-                },
-              },
-              required: [
-                'matchedFaqIds',
-                'replyText',
-                'preservedFacts',
-                'missingInfoNote',
-                'hasUnverifiedInfo',
-                'unverifiedTopics',
-              ],
+    let lastError: unknown;
+
+    for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx += 1) {
+      const modelName = candidateModels[modelIdx];
+      const maxAttempts = modelIdx === 0 ? 2 : 1;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          response = await ai.models.generateContent({
+            model: modelName,
+            contents,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema,
             },
-          },
-        });
-        break;
-      } catch (err) {
-        if (attempt >= maxAttempts || !isTransientGeminiError(err)) {
-          throw err;
+          });
+          modelCooldownUntil.delete(modelName);
+          lastError = undefined;
+          break;
+        } catch (err) {
+          lastError = err;
+          const e = err as { status?: number; statusCode?: number; message?: string };
+          const code = e.statusCode ?? e.status;
+          if (code === 429 || String(e.message ?? '').includes('RESOURCE_EXHAUSTED')) {
+            modelCooldownUntil.set(modelName, Date.now() + parseRetryDelayMs(err));
+          }
+          if (attempt < maxAttempts && isRetryableTransientError(err)) {
+            const delayMs = 450 * attempt + Math.floor(Math.random() * 200);
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            continue;
+          }
+          break;
         }
-        const delayMs = 450 * attempt + Math.floor(Math.random() * 200);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
+      if (response) break;
+      if (modelIdx < candidateModels.length - 1 && isFallbackEligibleError(lastError)) {
+        continue;
+      }
+      break;
+    }
+
+    if (!response && lastError) {
+      throw lastError;
     }
 
     const rawText = (response?.text ?? '').trim();
@@ -1128,9 +1220,13 @@ export async function createAppServer(
 
     const rawReplyText =
       typeof parsed.replyText === 'string' ? parsed.replyText.trim().slice(0, 5000) : '';
-    const replyText = rawReplyText.replace(/ครับ\s*\/\s*ค่ะ/g, 'ค่ะ');
+    const replyText = rawReplyText
+      .replace(/ครับ\s*\/\s*ค่ะ/g, 'ค่ะ')
+      .replace(/นะคะ\s*\/\s*นะครับ/g, 'นะคะ')
+      .replace(/นะครับ(?=$|[\s.,!?"'”’)\]])/gm, 'นะคะ')
+      .replace(/ครับ(?=$|[\s.,!?"'”’)\]])/gm, 'ค่ะ');
 
-    return {
+    const finalResult: FaqAiAssistResult = {
       matchedFaqIds,
       replyText,
       preservedFacts,
@@ -1138,6 +1234,21 @@ export async function createAppServer(
       hasUnverifiedInfo,
       unverifiedTopics,
     };
+
+    if (faqAiCache.size >= 100) {
+      const oldestKey = faqAiCache.keys().next().value;
+      if (oldestKey) faqAiCache.delete(oldestKey);
+    }
+    faqAiCache.set(cacheKey, { expiresAt: Date.now() + FAQ_AI_CACHE_TTL_MS, result: finalResult });
+
+    return finalResult;
+    };
+
+    const promise = runGeneration().finally(() => {
+      inFlightFaqAi.delete(cacheKey);
+    });
+    inFlightFaqAi.set(cacheKey, promise);
+    return promise;
   };
 
   app.post(
@@ -1197,18 +1308,17 @@ export async function createAppServer(
         });
       }
 
-      if (sanitizedFaqs.length === 0) {
-        res.status(400).json({ error: 'ยังไม่มีข้อมูล FAQ ในคลังสำหรับการค้นหาและปรับสำนวน' });
-        return;
-      }
-
-      if (mode === 'search_and_answer' && !customerQuery) {
+      if (mode === 'rephrase') {
+        if (sanitizedFaqs.length === 0) {
+          res.status(400).json({ error: 'ยังไม่มีข้อมูล FAQ ในคลังสำหรับการปรับสำนวน' });
+          return;
+        }
+        if (!selectedFaqId && !customerQuery && !currentDraftText) {
+          res.status(400).json({ error: 'กรุณาเลือก FAQ หรือระบุข้อความที่ต้องการปรับสำนวน' });
+          return;
+        }
+      } else if (!customerQuery) {
         res.status(400).json({ error: 'กรุณากรอกหรือวางคำถามของลูกค้าก่อนค้นหาคำตอบ' });
-        return;
-      }
-
-      if (mode === 'rephrase' && !selectedFaqId && !customerQuery && !currentDraftText) {
-        res.status(400).json({ error: 'กรุณาเลือก FAQ หรือระบุข้อความที่ต้องการปรับสำนวน' });
         return;
       }
 
@@ -1217,7 +1327,7 @@ export async function createAppServer(
           ? sanitizedFaqs.filter((f) => f.id === selectedFaqId)
           : sanitizedFaqs;
 
-      if (faqsForPrompt.length === 0) {
+      if (mode === 'rephrase' && selectedFaqId && faqsForPrompt.length === 0) {
         res.status(404).json({ error: 'ไม่พบข้อมูล FAQ ที่เลือกไว้' });
         return;
       }
@@ -1232,16 +1342,23 @@ export async function createAppServer(
           variationSeed,
           faqs: faqsForPrompt,
         });
-        res.json(result);
+        res.json({
+          ...result,
+          replyText: result.replyText
+            .replace(/ครับ\s*\/\s*ค่ะ/g, 'ค่ะ')
+            .replace(/นะคะ\s*\/\s*นะครับ/g, 'นะคะ')
+            .replace(/นะครับ(?=$|[\s.,!?"'”’)\]])/gm, 'นะคะ')
+            .replace(/ครับ(?=$|[\s.,!?"'”’)\]])/gm, 'ค่ะ'),
+        });
       } catch (err) {
         const e = err as { status?: number; statusCode?: number; message?: string };
         const rawCode = e.statusCode ?? e.status ?? 500;
         const msg = e.message || 'ไม่สามารถเชื่อมต่อผู้ช่วย AI ได้ในขณะนี้';
-        console.error('FAQ AI assist error:', err);
 
         // NOTE: Preview reverse proxy (nginx) intercepts 403/502/503/504 with HTML pages (turning 502/503/504 into HTTP 200 warmup.html).
         // Always return 400/429/500 JSON from this endpoint so the client receives structured Thai error messages.
         const isAuthOrKeyDenied =
+          rawCode === 403 ||
           msg.includes('API_KEY') ||
           msg.includes('PERMISSION_DENIED') ||
           msg.includes('GEMINI_API_KEY');
@@ -1250,6 +1367,16 @@ export async function createAppServer(
           msg.includes('UNAVAILABLE') ||
           msg.toLowerCase().includes('high demand');
         const isRateLimit = rawCode === 429 || msg.includes('RESOURCE_EXHAUSTED');
+        const isModelUnavailable =
+          rawCode === 404 ||
+          msg.includes('NOT_FOUND') ||
+          msg.toLowerCase().includes('is not found');
+
+        if (isRateLimit) {
+          console.warn('FAQ AI assist rate-limited (429): quota reached');
+        } else {
+          console.error('FAQ AI assist error:', err);
+        }
 
         const safeStatus = isRateLimit
           ? 429
@@ -1257,15 +1384,42 @@ export async function createAppServer(
             ? 400
             : 500;
 
+        let rateLimitMsg =
+          'มีการเรียกใช้งานผู้ช่วย AI เกินโควตาชั่วคราว กรุณารอสักครู่แล้วลองใหม่อีกครั้ง';
+        if (isRateLimit) {
+          const retryMatch = /retryDelay["':\s]+(\d+)s/i.exec(msg) || /retry in (\d+)s/i.exec(msg);
+          const isDailyLimit = /PerDay/i.test(msg);
+          let waitText = '';
+          if (retryMatch) {
+            const totalSec = Number(retryMatch[1]);
+            if (Number.isFinite(totalSec) && totalSec > 0) {
+              const hrs = Math.floor(totalSec / 3600);
+              const mins = Math.ceil((totalSec % 3600) / 60);
+              if (hrs > 0) {
+                waitText = `ประมาณ ${hrs} ชม. ${mins} นาที`;
+              } else if (totalSec >= 60) {
+                waitText = `ประมาณ ${Math.ceil(totalSec / 60)} นาที`;
+              } else {
+                waitText = `ประมาณ ${totalSec} วินาที`;
+              }
+            }
+          }
+          rateLimitMsg = isDailyLimit
+            ? `โควตาผู้ช่วย AI (Free Tier รายวัน) เต็มชั่วคราว${waitText ? ` รอรีเซ็ตในอีก ${waitText}` : ''} (หรือเปิดใช้งานคีย์แบบชำระเงินใน Settings > Secrets เพื่อเพิ่มโควตา)`
+            : `เรียกใช้งานผู้ช่วย AI ถี่เกินกำหนด (Free Tier รายนาที)${waitText ? ` กรุณารอ ${waitText} แล้วลองใหม่` : ' กรุณารอสักครู่แล้วลองใหม่อีกครั้ง'}`;
+        }
+
         const friendlyError = msg.includes('GEMINI_API_KEY')
           ? msg
           : isAuthOrKeyDenied
             ? 'การเชื่อมต่อ Gemini API ถูกปฏิเสธ กรุณาตรวจสอบ GEMINI_API_KEY ใน Settings > Secrets'
             : isRateLimit
-              ? 'มีการเรียกใช้งานผู้ช่วย AI เกินโควตาชั่วคราว กรุณารอสักครู่แล้วลองใหม่อีกครั้ง'
+              ? rateLimitMsg
               : isHighDemand
                 ? 'ขณะนี้โมเดล AI มีผู้ใช้งานหนาแน่นชั่วคราว กรุณากดลองใหม่อีกครั้งในสักครู่'
-                : msg;
+                : isModelUnavailable
+                  ? 'ไม่พบโมเดล AI ที่เรียกใช้งานบนระบบในขณะนี้ กรุณาลองใหม่อีกครั้ง'
+                  : msg;
 
         res.status(safeStatus).json({ error: friendlyError });
       }
@@ -1883,12 +2037,13 @@ export async function createAppServer(
     res.sendFile(filePath, { dotfiles: 'allow' });
   });
 
-  // Delete attachment (when Admin deletes note or removes unsaved/removed attachment)
+  // Delete attachment (when owner, TL/Admin deletes note or removes unsaved/removed attachment)
   app.delete(
     '/api/attachments/:caseId/:attachmentId',
     requireActiveStaff,
-    (req: AuthenticatedRequest, res) => {
-      if (!req.staffUser) {
+    async (req: AuthenticatedRequest, res) => {
+      const staff = req.staffUser;
+      if (!staff) {
         res.status(401).json({ error: 'ไม่มีสิทธิ์ลบไฟล์แนบ' });
         return;
       }
@@ -1901,6 +2056,14 @@ export async function createAppServer(
 
       const row = getStmt.get(attachmentId, caseId) as AttachmentRow | undefined;
       if (row) {
+        const isOwner = row.uploader_uid === staff.uid;
+        const isManagerRole = staff.role === 'admin' || staff.role === 'tl';
+        const isAllowed = isOwner || isManagerRole || (await isFirebaseAdminUser(staff, firebaseCfg));
+        if (!isAllowed) {
+          res.status(403).json({ error: 'ไม่มีสิทธิ์ลบไฟล์แนบของผู้อื่น' });
+          return;
+        }
+
         const filePath = path.resolve(uploadsDir, path.basename(row.storage_filename));
         if (isConfinedPath(uploadsDir, filePath) && fs.existsSync(filePath)) {
           try {
@@ -1916,17 +2079,44 @@ export async function createAppServer(
     }
   );
 
+  // Explicit JSON 405 Method Not Allowed for known /api/* endpoints called with unsupported HTTP methods
+  const methodNotAllowedHandlers: Array<[string, string]> = [
+    ['/api/health', 'GET'],
+    ['/api/faq/ai-assist', 'POST'],
+    ['/api/admin/webhooks', 'GET'],
+    ['/api/admin/webhooks/:teamId', 'PUT, DELETE'],
+    ['/api/admin/webhooks/:teamId/test', 'POST'],
+    ['/api/webhooks/dispatch', 'POST'],
+    ['/api/attachments/init', 'POST'],
+    ['/api/attachments/chunk', 'POST'],
+    ['/api/attachments/complete', 'POST'],
+    ['/api/attachments', 'POST'],
+    ['/api/attachments/:caseId/:attachmentId', 'GET, DELETE'],
+  ];
+  for (const [routePath, allowMethods] of methodNotAllowedHandlers) {
+    app.all(routePath, (req, res) => {
+      res.setHeader('Allow', allowMethods);
+      res.status(405).json({
+        error: `เมธอด ${req.method} ไม่ได้รับอนุญาตสำหรับเส้นทางนี้ (รองรับเฉพาะ ${allowMethods})`,
+      });
+    });
+  }
+
   // Explicit JSON 404 for unknown /api/* routes so they never fall through to Vite SPA HTML
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'ไม่พบเส้นทาง API ที่เรียกใช้งาน' });
   });
 
-  // JSON error handler for /api/* routes (prevents Express HTML error pages on PayloadTooLargeError etc.)
+  // JSON error handler for /api/* routes (prevents Express HTML error pages on PayloadTooLargeError, malformed JSON, etc.)
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const e = err as { status?: number; statusCode?: number; type?: string; message?: string };
     const status = e.statusCode ?? e.status ?? 500;
     if (status === 413 || e.type === 'entity.too.large') {
       res.status(413).json({ error: 'ไฟล์หรือชิ้นส่วนมีขนาดใหญ่เกินกำหนด' });
+      return;
+    }
+    if (e.type === 'entity.parse.failed' || (err instanceof SyntaxError && status === 400)) {
+      res.status(400).json({ error: 'รูปแบบข้อมูล JSON ที่ส่งมาไม่ถูกต้อง' });
       return;
     }
     console.error('API error:', err);

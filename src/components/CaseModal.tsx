@@ -556,6 +556,14 @@ export const CaseModal: React.FC<CaseModalProps> = ({
   }, [activeCase?.mentioned_user_ids, allActiveUsers]);
 
   // Build unified chronological history timeline (case lifecycle, internal notes, edits, acks, SLA overdue, escalations)
+  const todayDateKey = toLocalDateInput(nowMs);
+  const timelineDayMs = useMemo(() => {
+    if (!todayDateKey) return nowMs;
+    const [y, m, d] = todayDateKey.split('-').map(Number);
+    return y && m && d ? new Date(y, m - 1, d, 12, 0, 0).getTime() : nowMs;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [todayDateKey]);
+
   const unifiedHistory = useMemo<UnifiedHistoryItem[]>(() => {
     if (!activeCase) return [];
     const items: UnifiedHistoryItem[] = [];
@@ -600,8 +608,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
     const overdueStartIso = computeOverdueStartIso(activeCase.sla_due_at);
     if (overdueStartIso) {
       const overdueStartMs = new Date(overdueStartIso).getTime();
-      const nowMs = Date.now();
-      const liveState = computeLiveSlaState(activeCase.sla_due_at, activeCase.status, nowMs);
+      const liveState = computeLiveSlaState(activeCase.sla_due_at, activeCase.status, timelineDayMs);
       const resolvedAfterOverdue =
         activeCase.status === 'done' &&
         activeCase.resolved_at &&
@@ -783,7 +790,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       historySortAsc ? a.timestampMs - b.timestampMs : b.timestampMs - a.timestampMs
     );
     return items;
-  }, [activeCase, allActiveUsers, teams, ackHistory, notes, editLogsByNote, escalationLogs, historySortAsc]);
+  }, [activeCase, allActiveUsers, teams, ackHistory, notes, editLogsByNote, escalationLogs, historySortAsc, timelineDayMs]);
 
   const filteredHistory = useMemo(() => {
     if (historyFilter === 'all') return unifiedHistory;

@@ -28,11 +28,20 @@ async function getAuthHeaders(includeJson = false): Promise<Record<string, strin
 }
 
 async function parseJsonResponse<T>(resp: Response, fallbackError: string): Promise<T> {
+  if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+    throw new Error('เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง');
+  }
   const text = await resp.text();
   let parsed: Record<string, unknown> = {};
   try {
     parsed = JSON.parse(text || '{}') as Record<string, unknown>;
   } catch {
+    if (resp.status === 405) {
+      throw new Error(`${fallbackError} (HTTP 405 — ปลายทางไม่รองรับคำขอ API)`);
+    }
+    if (text.trimStart().startsWith('<')) {
+      throw new Error(`${fallbackError} (เซิร์ฟเวอร์ตอบกลับเป็นหน้าเว็บ HTTP ${resp.status})`);
+    }
     throw new Error(resp.ok ? fallbackError : `${fallbackError} (HTTP ${resp.status})`);
   }
   if (!resp.ok) {
@@ -44,7 +53,7 @@ async function parseJsonResponse<T>(resp: Response, fallbackError: string): Prom
 
 export async function fetchAdminTeamWebhooks(): Promise<TeamWebhookConfig[]> {
   const headers = await getAuthHeaders();
-  const resp = await fetch('/api/admin/webhooks', { headers });
+  const resp = await fetch('/api/admin/webhooks', { headers, redirect: 'manual' });
   const data = await parseJsonResponse<{ webhooks?: TeamWebhookConfig[] }>(
     resp,
     'ไม่สามารถโหลดการตั้งค่า Webhook ได้'
@@ -59,6 +68,7 @@ export async function saveAdminTeamWebhook(
   const headers = await getAuthHeaders(true);
   const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}`, {
     method: 'PUT',
+    redirect: 'manual',
     headers,
     body: JSON.stringify(payload),
   });
@@ -76,9 +86,16 @@ export async function testAdminTeamWebhook(
   const headers = await getAuthHeaders(true);
   const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}/test`, {
     method: 'POST',
+    redirect: 'manual',
     headers,
     body: JSON.stringify({ teamName }),
   });
+  if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+    return {
+      ok: false,
+      error: 'เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง',
+    };
+  }
   const text = await resp.text();
   try {
     const data = JSON.parse(text || '{}') as {
@@ -103,6 +120,7 @@ export async function deleteAdminTeamWebhook(teamId: string): Promise<void> {
   const headers = await getAuthHeaders();
   const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}`, {
     method: 'DELETE',
+    redirect: 'manual',
     headers,
   });
   await parseJsonResponse<{ ok?: boolean }>(resp, 'ไม่สามารถลบ Webhook ได้');

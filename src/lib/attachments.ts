@@ -117,6 +117,12 @@ function parseErrorFromResponse(status: number, bodyText: string, contentType: s
   if (status === 401) {
     return 'สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง';
   }
+  if (status === 403 && bodyText.trimStart().startsWith('<')) {
+    return 'เซสชันหมดอายุหรือถูกปฏิเสธการเข้าถึง กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง';
+  }
+  if (status === 405) {
+    return 'ไม่พบบริการรับอัปโหลดไฟล์ในโหมดนี้ (HTTP 405) กรุณารีเฟรชหน้าเว็บแล้วลองใหม่';
+  }
   if (status === 413) {
     return 'ไฟล์มีขนาดเกินขีดจำกัดการส่งต่อครั้ง';
   }
@@ -292,6 +298,7 @@ async function uploadChunked(
   const totalChunks = Math.max(1, Math.ceil(file.size / chunkSizeBytes));
   const initResp = await fetch('/api/attachments/init', {
     method: 'POST',
+    redirect: 'manual',
     headers: {
       Authorization: `Bearer ${idToken}`,
       'Content-Type': 'application/json',
@@ -304,6 +311,10 @@ async function uploadChunked(
       totalChunks,
     }),
   });
+
+  if (initResp.type === 'opaqueredirect' || (initResp.status >= 300 && initResp.status < 400)) {
+    throw new Error('เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง');
+  }
 
   const initText = await initResp.text();
   if (!initResp.ok) {
@@ -349,12 +360,20 @@ async function uploadChunked(
 
   const completeResp = await fetch('/api/attachments/complete', {
     method: 'POST',
+    redirect: 'manual',
     headers: {
       Authorization: `Bearer ${idToken}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ uploadId: initData.uploadId }),
   });
+
+  if (
+    completeResp.type === 'opaqueredirect' ||
+    (completeResp.status >= 300 && completeResp.status < 400)
+  ) {
+    throw new Error('เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง');
+  }
 
   const completeText = await completeResp.text();
   if (!completeResp.ok) {

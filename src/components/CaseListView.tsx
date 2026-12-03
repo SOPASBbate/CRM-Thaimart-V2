@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { formatActionErrorMessage } from '../lib/firestoreService.ts';
 import {
   computeAlertStage,
@@ -42,11 +43,11 @@ interface CaseListViewProps {
   teams: Team[];
   nowMs: number;
   loading: boolean;
-  statusFilter: 'all' | CaseStatus;
+  statusFilter: 'all' | 'open' | CaseStatus;
   slaFilter: 'all' | 'alert' | 'overdue' | 'due_today' | 'normal';
   teamFilter: string | null;
   searchQuery: string;
-  onStatusFilterChange: (val: 'all' | CaseStatus) => void;
+  onStatusFilterChange: (val: 'all' | 'open' | CaseStatus) => void;
   onSlaFilterChange: (val: 'all' | 'alert' | 'overdue' | 'due_today' | 'normal') => void;
   onTeamFilterChange: (val: string | null) => void;
   onSearchChange: (val: string) => void;
@@ -138,14 +139,14 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
   };
 
   const handleCopyCaseNo = async (id: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(label);
+    const ok = await copyTextToClipboard(label);
+    if (ok) {
       setCopiedId(id);
       onNotify(`คัดลอกเลขเคส ${label} แล้ว`, 'success');
       window.setTimeout(() => {
         setCopiedId((prev) => (prev === id ? null : prev));
       }, 1500);
-    } catch {
+    } else {
       onNotify('ไม่สามารถคัดลอกเลขเคสได้', 'error');
     }
   };
@@ -164,7 +165,11 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
           (c.mentioned_user_ids ?? []).includes(currentUser.uid);
         if (!mine) return false;
       }
-      if (statusFilter !== 'all' && c.status !== statusFilter) return false;
+      if (statusFilter === 'open') {
+        if (c.status === 'done') return false;
+      } else if (statusFilter !== 'all' && c.status !== statusFilter) {
+        return false;
+      }
       if (!isAgent && teamFilter !== null && c.team_id !== teamFilter) return false;
       const liveSla = computeLiveSlaState(c.sla_due_at, c.status, nowMs);
       if (slaFilter === 'alert' && liveSla !== 'overdue' && liveSla !== 'due_today') return false;
@@ -317,6 +322,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
               {(
                 [
                   { id: 'all', label: 'ทั้งหมด' },
+                  { id: 'open', label: 'งานค้างทั้งหมด' },
                   { id: 'todo', label: 'รอดำเนินการ' },
                   { id: 'in_progress', label: 'กำลังดำเนินการ' },
                   { id: 'done', label: 'ปิดเคสแล้ว' },

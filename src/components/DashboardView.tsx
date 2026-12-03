@@ -12,6 +12,7 @@ import {
   Plus,
 } from 'lucide-react';
 import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { formatActionErrorMessage } from '../lib/firestoreService.ts';
 import {
   computeLiveSlaState,
@@ -38,7 +39,7 @@ interface DashboardViewProps {
   onFilterByTeam: (teamId: string | null) => void;
   onGoToCases: () => void;
   onSelectKpiFilter: (preset: {
-    status: 'all' | CaseStatus;
+    status: 'all' | 'open' | CaseStatus;
     sla: 'all' | 'alert' | 'overdue' | 'due_today' | 'normal';
   }) => void;
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void;
@@ -84,14 +85,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   const handleCopyCaseNo = async (id: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(label);
+    const ok = await copyTextToClipboard(label);
+    if (ok) {
       setCopiedId(id);
       onNotify(`คัดลอกเลขเคส ${label} แล้ว`, 'success');
       window.setTimeout(() => {
         setCopiedId((prev) => (prev === id ? null : prev));
       }, 1500);
-    } catch {
+    } else {
       onNotify('ไม่สามารถคัดลอกเลขเคสได้', 'error');
     }
   };
@@ -180,7 +181,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <button
           type="button"
-          onClick={() => onSelectKpiFilter({ status: 'todo', sla: 'all' })}
+          onClick={() => onSelectKpiFilter({ status: 'open', sla: 'all' })}
           className="group text-left bg-white border border-slate-200 hover:border-blue-300 crm-kpi-card rounded-xl p-5 cursor-pointer"
         >
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
