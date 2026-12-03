@@ -1054,6 +1054,152 @@
         "read_at",
         "created_at"
       ]
+    },
+    "FaqItem": {
+      "title": "FaqItem",
+      "description": "Structured customer support FAQ knowledge base entry with customer reply, immutable key facts, and internal CS note.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          }
+        },
+        "master_answer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "key_facts": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "internal_note": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "is_pinned": {
+          "type": "boolean"
+        },
+        "is_archived": {
+          "type": "boolean"
+        },
+        "created_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "created_by_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updated_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updated_by_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "category",
+        "tags",
+        "master_answer",
+        "key_facts",
+        "internal_note",
+        "is_pinned",
+        "is_archived",
+        "created_by",
+        "created_by_name",
+        "updated_by",
+        "updated_by_name",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "FaqCategory": {
+      "title": "FaqCategory",
+      "description": "Managed FAQ category managed exclusively by Team Leaders and Admins.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "is_archived": {
+          "type": "boolean"
+        },
+        "created_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "created_by_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "is_archived",
+        "created_by",
+        "created_by_name",
+        "created_at",
+        "updated_at"
+      ]
     }
   },
   "firestore": {
@@ -1116,6 +1262,14 @@
     "/cases/{caseId}/escalation_logs/{logId}": {
       "schema": { "$ref": "#/entities/CaseEscalationLog" },
       "description": "Per-case escalation audit history."
+    },
+    "/faqs/{faqId}": {
+      "schema": { "$ref": "#/entities/FaqItem" },
+      "description": "Structured CS FAQ knowledge base entries for search and AI-assisted reply drafting."
+    },
+    "/faq_categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/FaqCategory" },
+      "description": "Managed FAQ categories created and deleted exclusively by TL and Admin roles."
     }
   }
 }

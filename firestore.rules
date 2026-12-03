@@ -236,6 +236,60 @@ service cloud.firestore {
         (list.size() == 0 || (list.size() >= 1 && isValidId(list[0])));
     }
 
+    function isValidFaqTags(list) {
+      return list is list &&
+        list.size() <= 12 &&
+        (list.size() == 0 || (list.size() >= 1 && list[0] is string && list[0].size() >= 1 && list[0].size() <= 60));
+    }
+
+    function isValidFaqItem(data, docId) {
+      return data.keys().hasAll([
+          'id', 'title', 'category', 'tags', 'master_answer',
+          'key_facts', 'internal_note', 'is_pinned', 'is_archived',
+          'created_by', 'created_by_name', 'updated_by', 'updated_by_name',
+          'created_at', 'updated_at'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'title', 'category', 'tags', 'master_answer',
+          'key_facts', 'internal_note', 'is_pinned', 'is_archived',
+          'created_by', 'created_by_name', 'updated_by', 'updated_by_name',
+          'created_at', 'updated_at'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == docId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+        isValidFaqTags(data.tags) &&
+        data.master_answer is string && data.master_answer.size() >= 1 && data.master_answer.size() <= 4000 &&
+        data.key_facts is string && data.key_facts.size() <= 1000 &&
+        data.internal_note is string && data.internal_note.size() <= 1500 &&
+        data.is_pinned is bool &&
+        data.is_archived is bool &&
+        isValidId(data.created_by) &&
+        data.created_by_name is string && data.created_by_name.size() >= 1 && data.created_by_name.size() <= 120 &&
+        isValidId(data.updated_by) &&
+        data.updated_by_name is string && data.updated_by_name.size() >= 1 && data.updated_by_name.size() <= 120 &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidFaqCategory(data, docId) {
+      return data.keys().hasAll([
+          'id', 'name', 'is_archived', 'created_by', 'created_by_name', 'created_at', 'updated_at'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'name', 'is_archived', 'created_by', 'created_by_name', 'created_at', 'updated_at'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == docId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.is_archived is bool &&
+        isValidId(data.created_by) &&
+        data.created_by_name is string && data.created_by_name.size() >= 1 && data.created_by_name.size() <= 120 &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
     function isMentionedOnCase(caseData) {
       return (
         ('mentioned_user_ids' in caseData &&
@@ -1153,6 +1207,57 @@ service cloud.firestore {
           allow delete: if isAdmin() && isValidId(caseId) && isValidId(noteId) && isValidId(logId);
         }
       }
+    }
+
+    // CS FAQ Knowledge Base
+    match /faqs/{faqId} {
+      allow get: if isActiveUser() && isValidId(faqId) &&
+        (isAdmin() || isTL() || existing().is_archived == false);
+      allow list: if isActiveUser() &&
+        (isAdmin() || isTL() || existing().is_archived == false);
+      allow create: if (isAdmin() || isTL()) && isValidId(faqId) &&
+        isValidFaqItem(incoming(), faqId) &&
+        incoming().created_by == request.auth.uid &&
+        incoming().updated_by == request.auth.uid &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time;
+      allow update: if (isAdmin() || isTL()) && isValidId(faqId) &&
+        isValidFaqItem(incoming(), faqId) &&
+        incoming().id == existing().id &&
+        incoming().created_by == existing().created_by &&
+        incoming().created_by_name == existing().created_by_name &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_by == request.auth.uid &&
+        incoming().updated_at == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'category', 'tags', 'master_answer',
+          'key_facts', 'internal_note', 'is_pinned', 'is_archived',
+          'updated_by', 'updated_by_name', 'updated_at'
+        ]);
+      allow delete: if (isAdmin() || isTL()) && isValidId(faqId);
+    }
+
+    // CS FAQ Categories (read by active staff; create/update/delete strictly TL & Admin)
+    match /faq_categories/{categoryId} {
+      allow get: if isActiveUser() && isValidId(categoryId) &&
+        (isAdmin() || isTL() || existing().is_archived == false);
+      allow list: if isActiveUser() &&
+        (isAdmin() || isTL() || existing().is_archived == false);
+      allow create: if (isAdmin() || isTL()) && isValidId(categoryId) &&
+        isValidFaqCategory(incoming(), categoryId) &&
+        incoming().is_archived == false &&
+        incoming().created_by == request.auth.uid &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time;
+      allow update: if (isAdmin() || isTL()) && isValidId(categoryId) &&
+        isValidFaqCategory(incoming(), categoryId) &&
+        incoming().id == existing().id &&
+        incoming().created_by == existing().created_by &&
+        incoming().created_by_name == existing().created_by_name &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_at == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'is_archived', 'updated_at']);
+      allow delete: if (isAdmin() || isTL()) && isValidId(categoryId);
     }
   }
 }

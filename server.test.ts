@@ -148,6 +148,7 @@ try {
     ['POST', '/api/attachments/init'],
     ['POST', '/api/attachments'],
     ['DELETE', '/api/attachments/case_1/att_1'],
+    ['POST', '/api/faq/ai-assist'],
   ] as const) {
     const r = await originalFetch(`${baseUrl}${endpoint}`, { method });
     assert.equal(r.status, 401, `${method} ${endpoint} must reject unauthenticated calls with 401`);
@@ -344,7 +345,212 @@ try {
   assert.deepEqual(await dispatch2.json(), { ok: true, sent: 0 });
   assert.equal(webhookReceived.length, 1);
 
-  console.log('Verified all server.ts API, RBAC, SSRF, attachment, and webhook dedup tests.');
+  // 8. FAQ AI endpoint validates inputs and returns explicit 500 JSON (never 502/503/504 intercepted by proxy) when GEMINI_API_KEY is unset
+  const origKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    const unknownApiRes = await originalFetch(`${baseUrl}/api/non-existent-route`, {
+      method: 'POST',
+    });
+    assert.equal(unknownApiRes.status, 404);
+    const unknownApiBody = (await unknownApiRes.json()) as { error?: string };
+    assert.ok(unknownApiBody.error);
+
+    const badFaqRes = await originalFetch(`${baseUrl}/api/faq/ai-assist`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-agent',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ mode: 'search_and_answer', customerQuery: '', faqs: [] }),
+    });
+    assert.equal(badFaqRes.status, 400);
+
+    const noKeyRes = await originalFetch(`${baseUrl}/api/faq/ai-assist`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-agent',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mode: 'search_and_answer',
+        customerQuery: 'ขอคืนเงินกี่วัน',
+        tone: 'official_chat',
+        variationSeed: 1,
+        faqs: [
+          {
+            id: 'faq_1',
+            title: 'การคืนเงิน',
+            category: 'การชำระเงิน',
+            tags: ['คืนเงิน'],
+            master_answer: 'คืนเงินภายใน 3-5 วันทำการ',
+            key_facts: '3-5 วันทำการ',
+          },
+        ],
+      }),
+    });
+    assert.equal(noKeyRes.status, 500);
+    const noKeyBody = (await noKeyRes.json()) as { error?: string };
+    assert.match(String(noKeyBody.error ?? ''), /GEMINI_API_KEY/);
+  } finally {
+    if (origKey !== undefined) {
+      process.env.GEMINI_API_KEY = origKey;
+    }
+  }
+
+  // 9. FAQ AI endpoint works cleanly with injected generator, official channels, unverified flags, and 503->500 mapping
+  let capturedInput: Record<string, unknown> | null = null;
+  let shouldSimulate503 = false;
+  let shouldSimulateOutsideFaq = false;
+  const faqMockServer = await createAppServer({
+    dataDir: fs.mkdtempSync(path.join(tmpRoot, 'faq-mock-')),
+    enableVite: false,
+    firebaseConfigOverride: {
+      apiKey: 'test-api-key',
+      projectId: 'test-project',
+      firestoreDatabaseId: '(default)',
+    },
+    faqAiGenerator: async (input) => {
+      if (shouldSimulate503) {
+        const err = new Error('This model is currently experiencing high demand. status UNAVAILABLE');
+        (err as { status?: number }).status = 503;
+        throw err;
+      }
+      capturedInput = input as unknown as Record<string, unknown>;
+      if (shouldSimulateOutsideFaq) {
+        return {
+          matchedFaqIds: [],
+          replyText:
+            'สวัสดีครับ ทางบริษัทขออนุญาตแจ้งเบื้องต้นเกี่ยวกับบริการรับเปลี่ยนแบตเตอรี่ รบกวนคุณลูกค้าติดต่อแอดมินทางแชทออฟฟิเชียลเพื่อตรวจสอบเงื่อนไขเพิ่มเติมนะครับ',
+          preservedFacts: [],
+          missingInfoNote: 'ไม่มีข้อมูลค่าบริการเปลี่ยนแบตเตอรี่ในคลัง FAQ กรุณาตรวจสอบกับฝ่ายเทคนิคก่อนส่ง',
+          hasUnverifiedInfo: true,
+          unverifiedTopics: ['เงื่อนไขและค่าบริการเปลี่ยนแบตเตอรี่'],
+        };
+      }
+      return {
+        matchedFaqIds: ['faq_refund'],
+        replyText: 'สวัสดีครับ กรณีคืนเงินจะใช้เวลา 3-5 วันทำการครับ',
+        preservedFacts: ['3-5 วันทำการ'],
+        missingInfoNote: '',
+        hasUnverifiedInfo: false,
+        unverifiedTopics: [],
+      };
+    },
+  });
+  try {
+    await new Promise<void>((resolve) => {
+      faqMockServer.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const mockAddr = faqMockServer.httpServer.address() as AddressInfo;
+    const mockBaseUrl = `http://127.0.0.1:${mockAddr.port}`;
+    const okFaqRes = await originalFetch(`${mockBaseUrl}/api/faq/ai-assist`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-agent',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mode: 'search_and_answer',
+        customerQuery: 'ยกเลิกแล้วได้เงินคืนกี่วัน',
+        tone: 'official_comment',
+        variationSeed: 3,
+        faqs: [
+          {
+            id: 'faq_refund',
+            title: 'การคืนเงิน',
+            category: 'การชำระเงิน',
+            tags: ['คืนเงิน'],
+            master_answer: 'คืนเงินภายใน 3-5 วันทำการ',
+            key_facts: '3-5 วันทำการ',
+          },
+        ],
+      }),
+    });
+    assert.equal(okFaqRes.status, 200);
+    const okJson = (await okFaqRes.json()) as {
+      matchedFaqIds: string[];
+      replyText: string;
+      preservedFacts: string[];
+      hasUnverifiedInfo: boolean;
+      unverifiedTopics: string[];
+    };
+    assert.deepEqual(okJson.matchedFaqIds, ['faq_refund']);
+    assert.match(okJson.replyText, /3-5 วันทำการ/);
+    assert.equal(okJson.hasUnverifiedInfo, false);
+    assert.deepEqual(okJson.unverifiedTopics, []);
+    assert.equal((capturedInput as { tone?: string } | null)?.tone, 'official_comment');
+    assert.equal((capturedInput as { variationSeed?: number } | null)?.variationSeed, 3);
+
+    shouldSimulateOutsideFaq = true;
+    const outsideFaqRes = await originalFetch(`${mockBaseUrl}/api/faq/ai-assist`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-agent',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mode: 'search_and_answer',
+        customerQuery: 'เปลี่ยนแบตเตอรี่นอกประกันคิดเงินเท่าไร',
+        tone: 'official_comment',
+        variationSeed: 1,
+        faqs: [
+          {
+            id: 'faq_refund',
+            title: 'การคืนเงิน',
+            category: 'การชำระเงิน',
+            tags: ['คืนเงิน'],
+            master_answer: 'คืนเงินภายใน 3-5 วันทำการ',
+            key_facts: '3-5 วันทำการ',
+          },
+        ],
+      }),
+    });
+    assert.equal(outsideFaqRes.status, 200);
+    const outsideJson = (await outsideFaqRes.json()) as {
+      matchedFaqIds: string[];
+      hasUnverifiedInfo: boolean;
+      unverifiedTopics: string[];
+      missingInfoNote: string;
+    };
+    assert.deepEqual(outsideJson.matchedFaqIds, []);
+    assert.equal(outsideJson.hasUnverifiedInfo, true);
+    assert.equal(outsideJson.unverifiedTopics.length, 1);
+    assert.match(outsideJson.missingInfoNote, /FAQ/);
+    shouldSimulateOutsideFaq = false;
+
+    shouldSimulate503 = true;
+    const busyRes = await originalFetch(`${mockBaseUrl}/api/faq/ai-assist`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-agent',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mode: 'search_and_answer',
+        customerQuery: 'ยกเลิกแล้วได้เงินคืนกี่วัน',
+        tone: 'official_chat',
+        variationSeed: 1,
+        faqs: [
+          {
+            id: 'faq_refund',
+            title: 'การคืนเงิน',
+            category: 'การชำระเงิน',
+            tags: ['คืนเงิน'],
+            master_answer: 'คืนเงินภายใน 3-5 วันทำการ',
+            key_facts: '3-5 วันทำการ',
+          },
+        ],
+      }),
+    });
+    assert.equal(busyRes.status, 500);
+    const busyBody = (await busyRes.json()) as { error?: string };
+    assert.match(String(busyBody.error ?? ''), /หนาแน่นชั่วคราว/);
+  } finally {
+    await faqMockServer.close();
+  }
+
+  console.log('Verified all server.ts API, RBAC, SSRF, attachment, webhook dedup, and FAQ AI tests.');
 } finally {
   globalThis.fetch = originalFetch;
   await server.close();

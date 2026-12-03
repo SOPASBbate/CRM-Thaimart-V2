@@ -279,3 +279,64 @@ export interface TeamWebhookConfig {
   last_sent_at: string | null;
   updated_at: string | null;
 }
+
+export type FaqTone = 'official_chat' | 'official_comment';
+
+export type FaqAiMode = 'search_and_answer' | 'rephrase';
+
+export interface FaqCategoryItem {
+  id: string;
+  name: string;
+  is_archived: boolean;
+  created_by: string;
+  created_by_name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FaqItem {
+  id: string;
+  title: string;
+  category: string;
+  tags: string[];
+  master_answer: string;
+  key_facts: string;
+  internal_note: string;
+  is_pinned: boolean;
+  is_archived: boolean;
+  created_by: string;
+  created_by_name: string;
+  updated_by: string;
+  updated_by_name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FaqAiInputItem {
+  id: string;
+  title: string;
+  category: string;
+  tags: string[];
+  master_answer: string;
+  key_facts: string;
+}
+
+export interface FaqAiAssistRequest {
+  mode: FaqAiMode;
+  customerQuery: string;
+  selectedFaqId?: string;
+  currentDraftText?: string;
+  tone: FaqTone;
+  variationSeed: number;
+  faqs: FaqAiInputItem[];
+}
+
+export interface FaqAiAssistResponse {
+  matchedFaqIds: string[];
+  replyText: string;
+  preservedFacts: string[];
+  missingInfoNote: string;
+  hasUnverifiedInfo: boolean;
+  unverifiedTopics: string[];
+}
+

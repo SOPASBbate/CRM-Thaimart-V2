@@ -1,3 +1,4 @@
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
@@ -650,10 +651,42 @@ function resolveWritableDataDir(): string {
   throw new Error('No writable directory found for attachment storage');
 }
 
+export type FaqAiTone = 'official_chat' | 'official_comment';
+export type FaqAiMode = 'search_and_answer' | 'rephrase';
+
+export interface FaqAiKnowledgeItem {
+  id: string;
+  title: string;
+  category: string;
+  tags: string[];
+  master_answer: string;
+  key_facts: string;
+}
+
+export interface FaqAiAssistInput {
+  mode: FaqAiMode;
+  customerQuery: string;
+  selectedFaqId?: string;
+  currentDraftText?: string;
+  tone: FaqAiTone;
+  variationSeed: number;
+  faqs: FaqAiKnowledgeItem[];
+}
+
+export interface FaqAiAssistResult {
+  matchedFaqIds: string[];
+  replyText: string;
+  preservedFacts: string[];
+  missingInfoNote: string;
+  hasUnverifiedInfo: boolean;
+  unverifiedTopics: string[];
+}
+
 export interface AppServerOptions {
   dataDir?: string;
   enableVite?: boolean;
   firebaseConfigOverride?: FirebaseServerConfig;
+  faqAiGenerator?: (input: FaqAiAssistInput) => Promise<FaqAiAssistResult>;
 }
 
 export interface CreatedAppServer {
@@ -834,6 +867,411 @@ export async function createAppServer(
     next();
   });
 
+  // ==================== FAQ AI SMART SEARCH & PARAPHRASE ROUTE ====================
+  const generateFaqAiAssist = async (input: FaqAiAssistInput): Promise<FaqAiAssistResult> => {
+    if (options.faqAiGenerator) {
+      return options.faqAiGenerator(input);
+    }
+
+    const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      const err = new Error('ยังไม่ได้ตั้งค่า GEMINI_API_KEY บนเซิร์ฟเวอร์ (กรุณาตั้งค่าใน Settings > Secrets)');
+      (err as { statusCode?: number }).statusCode = 500;
+      throw err;
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+
+    const toneDirective =
+      input.tone === 'official_comment'
+        ? [
+            'ช่องทางและโทนภาษา: ตอบผ่าน Comment ออฟฟิเชียลของบริษัท (คอมเมนต์หน้าโพสต์/เพจ/โซเชียลสาธารณะ)',
+            '- ใช้ภาษาที่สุภาพ น่าเชื่อถือ กระชับ ชัดเจน และเป็นมิตรต่อสายตาสาธารณะ',
+            '- ห้ามขอข้อมูลส่วนตัวที่ละเอียดอ่อน (เช่น เบอร์โทร อีเมล เลขบัตร สลิป หรือที่อยู่) ในพื้นที่คอมเมนต์สาธารณะเด็ดขาด หากต้องตรวจสอบเคสเฉพาะบุคคลให้เชิญลูกค้าทักแชทหาแอดมินอย่างสุภาพ (เช่น "ทักแชทหาแอดมินได้เลยนะคะ")',
+          ].join('\n')
+        : [
+            'ช่องทางและโทนภาษา: ตอบผ่าน Chat ออฟฟิเชียลของบริษัท (LINE OA / Inbox / Live Chat)',
+            '- ใช้ภาษาที่สุภาพ อบอุ่น ใส่ใจ และน่าเชื่อถือในนามแอดมินของบริษัท',
+            '- จัดย่อหน้าสั้นหรือแบ่งบรรทัดให้อ่านง่ายบนจอมือถือ และสามารถสอบถามเลขออเดอร์หรือรายละเอียดเพิ่มเติมในแชทเพื่อให้แอดมินช่วยตรวจสอบต่อได้ทันที',
+          ].join('\n');
+
+    const personaRules = [
+      'กติกาสรรพนามและคำลงท้าย (บังคับใช้ทุกคำตอบ):',
+      '- เรียกแทนตัวเองและบริษัทว่า "แอดมิน" เสมอ (เช่น "สวัสดีค่ะ แอดมินขออนุญาตแจ้งรายละเอียด...", "แจ้งแอดมินได้เลยนะคะ") ห้ามใช้คำว่า "ทางบริษัท", "บริษัท", "ทางเรา", "เรา", "เจ้าหน้าที่" หรือ "ผม/ดิฉัน" แทนตัวเอง แม้ข้อความต้นฉบับใน FAQ จะใช้คำเหล่านั้นก็ตาม',
+      '- ใช้คำลงท้ายสุภาพว่า "ค่ะ" / "นะคะ" เท่านั้น ห้ามใช้ "ครับ" หรือ "ครับ/ค่ะ" ในคำตอบโดยเด็ดขาด',
+    ].join('\n');
+
+    const variationAngles = [
+      'ขึ้นต้นด้วยการทักทายรับทราบเรื่องอย่างสุภาพแล้วจึงเข้าสู่คำอธิบายหลัก',
+      'ขึ้นต้นด้วยคำตอบสรุปชัดเจนทันที แล้วค่อยขยายขั้นตอนหรือเงื่อนไขประกอบ',
+      'ใช้ภาษาที่ลื่นไหลเป็นลำดับขั้น (ขั้นแรก/ถัดมา หรือข้อย่อยอ่านง่าย) และเปลี่ยนคำเชื่อมให้ดูเป็นธรรมชาติ',
+      'ปรับโครงสร้างประโยคและคำศัพท์ทดแทนให้ต่างจากข้อความต้นฉบับโดยรักษาความหมายเดิม 100%',
+    ];
+    const selectedAngle = variationAngles[Math.abs(input.variationSeed) % variationAngles.length];
+
+    const systemInstruction = [
+      'คุณคือแอดมินทีม Customer Support (CS) สำหรับค้นหาคำตอบจากคลัง FAQ ปรับสำนวนตามช่องทางออฟฟิเชียล และช่วยร่างคำตอบเบื้องต้นกรณีไม่มีข้อมูลใน FAQ',
+      'กฎการตอบและตรวจสอบข้อมูล:',
+      '1. หากมีข้อมูลตรงในคลัง FAQ: ให้ยึดข้อมูลจาก FAQ เป็นหลัก 100% ห้ามบิดเบือนตัวเลข วัน/เวลา ค่าธรรมเนียม ระยะเวลา SLA เงื่อนไข หรือ URL จากช่อง key_facts และปรับสำนวนใหม่ให้เป็นธรรมชาติไม่ซ้ำร่างเดิม',
+      '2. หากคำถามลูกค้ามีหลายประเด็น: ให้ผสานคำตอบจากทุก FAQ ที่เกี่ยวข้องเข้าด้วยกันอย่างกลมกลืนเป็นข้อความเดียวที่พร้อมส่งลูกค้า',
+      '3. กรณีคำถามหรือบางประเด็น "ไม่มีข้อมูลในคลัง FAQ": อนุญาตให้ AI ช่วยคิดและร่างคำตอบเบื้องต้นที่เป็นประโยชน์ สุภาพ และสอดคล้องกับมาตรฐานงานบริการลูกค้าลงใน replyText ได้ (แต่ห้ามแต่งตัวเลขราคา/โปรโมชัน/เวลาชดเชยที่เจาะจงขึ้นมาเอง หากต้องรอตรวจสอบจริงให้ใช้ข้อความเช่น "[ระบุรายละเอียด/ตรวจสอบเพิ่มเติม]")',
+      '4. การติดป้ายเตือนตรวจสอบ (สำคัญมาก):',
+      '   - ตั้งค่า hasUnverifiedInfo = true ทันที หากมีส่วนใดส่วนหนึ่งของคำตอบที่ "ไม่มีในคลัง FAQ" หรือเป็นการที่ AI ช่วยคิดเพิ่มเติม',
+      '   - ระบุหัวข้อ/ประเด็นที่ไม่มีใน FAQ ลงใน unverifiedTopics (เช่น ["เงื่อนไขการรับประกันกรณีทำตกแตก", "ค่าจัดส่งด่วนพิเศษ"]) และอธิบายใน missingInfoNote ว่าแอดมินต้องตรวจสอบข้อมูลส่วนใดอย่างละเอียดก่อนกดส่งลูกค้า',
+      '   - หากคำตอบอ้างอิงจากคลัง FAQ ได้ครบทุกประเด็น (หรือเป็นโหมดปรับสำนวนจาก FAQ ที่เลือกโดยตรง) ให้ตั้งค่า hasUnverifiedInfo = false, unverifiedTopics = [] และ missingInfoNote = ""',
+      personaRules,
+      toneDirective,
+      `แนวทางการเรียบเรียงรอบนี้ (Variation #${input.variationSeed}): ${selectedAngle}`,
+    ].join('\n');
+
+    // Keep prompt compact for low-latency responses when the FAQ base is large
+    let faqsForContext = input.faqs;
+    if (input.mode === 'search_and_answer' && input.faqs.length > 25) {
+      const qTokens = input.customerQuery
+        .toLowerCase()
+        .split(/[\s,?.!/]+/)
+        .filter((t) => t.length >= 2);
+      faqsForContext = [...input.faqs]
+        .sort((a, b) => {
+          const hayA = `${a.title} ${a.category} ${a.tags.join(' ')} ${a.master_answer}`.toLowerCase();
+          const hayB = `${b.title} ${b.category} ${b.tags.join(' ')} ${b.master_answer}`.toLowerCase();
+          const scoreA = qTokens.reduce((acc, t) => acc + (hayA.includes(t) ? 1 : 0), 0);
+          const scoreB = qTokens.reduce((acc, t) => acc + (hayB.includes(t) ? 1 : 0), 0);
+          return scoreB - scoreA;
+        })
+        .slice(0, 25);
+    }
+
+    const knowledgeBaseJson = JSON.stringify(
+      faqsForContext.map((item) => ({
+        id: item.id,
+        title: item.title,
+        category: item.category,
+        tags: item.tags,
+        master_answer: item.master_answer,
+        key_facts: item.key_facts,
+      }))
+    );
+
+    const promptTask =
+      input.mode === 'rephrase'
+        ? 'rephrase_meaning_preserving'
+        : 'search_multi_faq_and_draft_reply';
+
+    const contents = [
+      `โหมดงาน: ${promptTask}`,
+      input.selectedFaqId ? `FAQ เป้าหมาย: ${input.selectedFaqId}` : '',
+      `ข้อความลูกค้า: ${
+        input.mode === 'rephrase'
+          ? input.customerQuery || 'ปรับสำนวนคำตอบจาก FAQ ที่เลือกโดยคงความหมายเดิม 100%'
+          : input.customerQuery
+      }`,
+      input.currentDraftText
+        ? `ร่างเดิม (ให้ปรับคำใหม่ไม่ให้ซ้ำ): ${input.currentDraftText}`
+        : '',
+      `คลัง FAQ JSON: ${knowledgeBaseJson}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const isTransientGeminiError = (err: unknown): boolean => {
+      const e = err as { status?: number; statusCode?: number; message?: string };
+      const code = e.statusCode ?? e.status;
+      if (code === 429 || code === 500 || code === 502 || code === 503 || code === 504) {
+        return true;
+      }
+      const msg = String(e.message ?? '').toUpperCase();
+      return (
+        msg.includes('UNAVAILABLE') ||
+        msg.includes('HIGH DEMAND') ||
+        msg.includes('DEADLINE_EXCEEDED') ||
+        msg.includes('ECONNRESET') ||
+        msg.includes('ETIMEDOUT') ||
+        msg.includes('FETCH FAILED')
+      );
+    };
+
+    let response: Awaited<ReturnType<typeof ai.models.generateContent>> | undefined;
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                matchedFaqIds: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: 'รายการ id ของ FAQ ที่ตรงกับคำถามลูกค้าจากคลังข้อมูลที่ให้มาเท่านั้น',
+                },
+                replyText: {
+                  type: Type.STRING,
+                  description: 'คำตอบภาษาไทยที่ปรับสำนวนใหม่ให้พร้อมส่งลูกค้าโดยคงความหมายและข้อมูลสำคัญครบถ้วน',
+                },
+                preservedFacts: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: 'รายการข้อเท็จจริง ตัวเลข SLA หรือเงื่อนไขสำคัญที่คงไว้ครบถ้วนในคำตอบ',
+                },
+                missingInfoNote: {
+                  type: Type.STRING,
+                  description:
+                    'หมายเหตุเตือน CS ว่าต้องตรวจสอบรายละเอียดส่วนใดก่อนส่งลูกค้ากรณีไม่มีข้อมูลใน FAQ (หากอ้างอิง FAQ ครบให้เป็นสตริงว่าง)',
+                },
+                hasUnverifiedInfo: {
+                  type: Type.BOOLEAN,
+                  description:
+                    'true เมื่อคำตอบมีส่วนที่ไม่มีข้อมูลในคลัง FAQ และ AI ช่วยคิด/ร่างเพิ่มเติมให้ตรวจสอบ, false เมื่ออ้างอิงข้อมูลจาก FAQ ครบถ้วน',
+                },
+                unverifiedTopics: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    'รายการประเด็นหรือข้อความที่ไม่มีในคลัง FAQ และเจ้าหน้าที่ต้องตรวจสอบอย่างละเอียดก่อนส่งลูกค้า',
+                },
+              },
+              required: [
+                'matchedFaqIds',
+                'replyText',
+                'preservedFacts',
+                'missingInfoNote',
+                'hasUnverifiedInfo',
+                'unverifiedTopics',
+              ],
+            },
+          },
+        });
+        break;
+      } catch (err) {
+        if (attempt >= maxAttempts || !isTransientGeminiError(err)) {
+          throw err;
+        }
+        const delayMs = 450 * attempt + Math.floor(Math.random() * 200);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+
+    const rawText = (response?.text ?? '').trim();
+    if (!rawText) {
+      throw new Error('โมเดล AI ไม่ได้ส่งข้อความคำตอบกลับมา กรุณาลองใหม่อีกครั้ง');
+    }
+
+    const normalizedJsonText = rawText
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    let parsed: Partial<FaqAiAssistResult>;
+    try {
+      parsed = JSON.parse(normalizedJsonText) as Partial<FaqAiAssistResult>;
+    } catch {
+      throw new Error('รูปแบบข้อมูลตอบกลับจาก AI ไม่สมบูรณ์ กรุณาลองใหม่อีกครั้ง');
+    }
+
+    const allowedIds = new Set(input.faqs.map((f) => f.id));
+    let matchedFaqIds = Array.isArray(parsed.matchedFaqIds)
+      ? Array.from(
+          new Set(
+            parsed.matchedFaqIds
+              .filter((id): id is string => typeof id === 'string' && allowedIds.has(id))
+          )
+        )
+      : [];
+
+    if (input.mode === 'rephrase' && input.selectedFaqId && allowedIds.has(input.selectedFaqId)) {
+      if (!matchedFaqIds.includes(input.selectedFaqId)) {
+        matchedFaqIds = [input.selectedFaqId, ...matchedFaqIds];
+      }
+    }
+
+    const preservedFacts = Array.isArray(parsed.preservedFacts)
+      ? parsed.preservedFacts
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map((item) => item.trim().slice(0, 300))
+          .slice(0, 12)
+      : [];
+
+    const unverifiedTopics = Array.isArray(parsed.unverifiedTopics)
+      ? parsed.unverifiedTopics
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map((item) => item.trim().slice(0, 240))
+          .slice(0, 10)
+      : [];
+
+    const missingInfoNote =
+      typeof parsed.missingInfoNote === 'string' ? parsed.missingInfoNote.trim().slice(0, 600) : '';
+
+    const hasUnverifiedInfo =
+      Boolean(parsed.hasUnverifiedInfo) ||
+      matchedFaqIds.length === 0 ||
+      unverifiedTopics.length > 0 ||
+      (input.mode === 'search_and_answer' && missingInfoNote.length > 0);
+
+    const effectiveMissingNote =
+      missingInfoNote ||
+      (hasUnverifiedInfo
+        ? 'คำตอบนี้มีส่วนที่ไม่มีข้อมูลในคลัง FAQ ของบริษัท (AI ช่วยร่างเบื้องต้น) กรุณาตรวจสอบนโยบาย ตัวเลข และเงื่อนไขจริงอย่างละเอียดก่อนส่งให้ลูกค้า'
+        : '');
+
+    const rawReplyText =
+      typeof parsed.replyText === 'string' ? parsed.replyText.trim().slice(0, 5000) : '';
+    const replyText = rawReplyText.replace(/ครับ\s*\/\s*ค่ะ/g, 'ค่ะ');
+
+    return {
+      matchedFaqIds,
+      replyText,
+      preservedFacts,
+      missingInfoNote: effectiveMissingNote,
+      hasUnverifiedInfo,
+      unverifiedTopics,
+    };
+  };
+
+  app.post(
+    '/api/faq/ai-assist',
+    requireActiveStaff,
+    express.json({ limit: '192kb' }),
+    async (req: AuthenticatedRequest, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawMode = String(body.mode ?? 'search_and_answer').trim();
+      const mode: FaqAiMode = rawMode === 'rephrase' ? 'rephrase' : 'search_and_answer';
+
+      const rawTone = String(body.tone ?? 'official_chat').trim();
+      const tone: FaqAiTone =
+        rawTone === 'official_comment' || rawTone === 'concise'
+          ? 'official_comment'
+          : 'official_chat';
+
+      const customerQuery =
+        typeof body.customerQuery === 'string' ? body.customerQuery.trim().slice(0, 2000) : '';
+      const selectedFaqIdRaw =
+        typeof body.selectedFaqId === 'string' ? body.selectedFaqId.trim() : '';
+      const selectedFaqId = VALID_ID_RE.test(selectedFaqIdRaw) ? selectedFaqIdRaw : undefined;
+      const currentDraftText =
+        typeof body.currentDraftText === 'string'
+          ? body.currentDraftText.trim().slice(0, 4000)
+          : '';
+
+      const rawSeed = Number(body.variationSeed ?? 1);
+      const variationSeed = Number.isFinite(rawSeed)
+        ? Math.min(10000, Math.max(1, Math.round(rawSeed)))
+        : 1;
+
+      const rawFaqs = Array.isArray(body.faqs) ? body.faqs : [];
+      const sanitizedFaqs: FaqAiKnowledgeItem[] = [];
+      for (const rawItem of rawFaqs.slice(0, 80)) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const id = String(item.id ?? '').trim();
+        const title = String(item.title ?? '').trim().slice(0, 200);
+        const category = String(item.category ?? '').trim().slice(0, 80);
+        const masterAnswer = String(item.master_answer ?? '').trim().slice(0, 4000);
+        const keyFacts = String(item.key_facts ?? '').trim().slice(0, 1000);
+        const tags = Array.isArray(item.tags)
+          ? item.tags
+              .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+              .map((t) => t.trim().slice(0, 60))
+              .slice(0, 12)
+          : [];
+        if (!VALID_ID_RE.test(id) || !title || !masterAnswer) continue;
+        sanitizedFaqs.push({
+          id,
+          title,
+          category: category || 'ทั่วไป',
+          tags,
+          master_answer: masterAnswer,
+          key_facts: keyFacts,
+        });
+      }
+
+      if (sanitizedFaqs.length === 0) {
+        res.status(400).json({ error: 'ยังไม่มีข้อมูล FAQ ในคลังสำหรับการค้นหาและปรับสำนวน' });
+        return;
+      }
+
+      if (mode === 'search_and_answer' && !customerQuery) {
+        res.status(400).json({ error: 'กรุณากรอกหรือวางคำถามของลูกค้าก่อนค้นหาคำตอบ' });
+        return;
+      }
+
+      if (mode === 'rephrase' && !selectedFaqId && !customerQuery && !currentDraftText) {
+        res.status(400).json({ error: 'กรุณาเลือก FAQ หรือระบุข้อความที่ต้องการปรับสำนวน' });
+        return;
+      }
+
+      const faqsForPrompt =
+        mode === 'rephrase' && selectedFaqId
+          ? sanitizedFaqs.filter((f) => f.id === selectedFaqId)
+          : sanitizedFaqs;
+
+      if (faqsForPrompt.length === 0) {
+        res.status(404).json({ error: 'ไม่พบข้อมูล FAQ ที่เลือกไว้' });
+        return;
+      }
+
+      try {
+        const result = await generateFaqAiAssist({
+          mode,
+          customerQuery,
+          selectedFaqId,
+          currentDraftText,
+          tone,
+          variationSeed,
+          faqs: faqsForPrompt,
+        });
+        res.json(result);
+      } catch (err) {
+        const e = err as { status?: number; statusCode?: number; message?: string };
+        const rawCode = e.statusCode ?? e.status ?? 500;
+        const msg = e.message || 'ไม่สามารถเชื่อมต่อผู้ช่วย AI ได้ในขณะนี้';
+        console.error('FAQ AI assist error:', err);
+
+        // NOTE: Preview reverse proxy (nginx) intercepts 403/502/503/504 with HTML pages (turning 502/503/504 into HTTP 200 warmup.html).
+        // Always return 400/429/500 JSON from this endpoint so the client receives structured Thai error messages.
+        const isAuthOrKeyDenied =
+          msg.includes('API_KEY') ||
+          msg.includes('PERMISSION_DENIED') ||
+          msg.includes('GEMINI_API_KEY');
+        const isHighDemand =
+          rawCode === 503 ||
+          msg.includes('UNAVAILABLE') ||
+          msg.toLowerCase().includes('high demand');
+        const isRateLimit = rawCode === 429 || msg.includes('RESOURCE_EXHAUSTED');
+
+        const safeStatus = isRateLimit
+          ? 429
+          : rawCode === 400 && !isAuthOrKeyDenied
+            ? 400
+            : 500;
+
+        const friendlyError = msg.includes('GEMINI_API_KEY')
+          ? msg
+          : isAuthOrKeyDenied
+            ? 'การเชื่อมต่อ Gemini API ถูกปฏิเสธ กรุณาตรวจสอบ GEMINI_API_KEY ใน Settings > Secrets'
+            : isRateLimit
+              ? 'มีการเรียกใช้งานผู้ช่วย AI เกินโควตาชั่วคราว กรุณารอสักครู่แล้วลองใหม่อีกครั้ง'
+              : isHighDemand
+                ? 'ขณะนี้โมเดล AI มีผู้ใช้งานหนาแน่นชั่วคราว กรุณากดลองใหม่อีกครั้งในสักครู่'
+                : msg;
+
+        res.status(safeStatus).json({ error: friendlyError });
+      }
+    }
+  );
+
   // ==================== ADMIN & TEAM WEBHOOK ROUTES ====================
   app.get('/api/admin/webhooks', requireActiveStaff, requireAdminStaff, (_req, res) => {
     const rows = listWebhooksStmt.all() as TeamWebhookRow[];
@@ -955,7 +1393,7 @@ export async function createAppServer(
         const msg = err instanceof Error ? err.message : 'ไม่สามารถส่งข้อความทดสอบได้';
         updateWebhookStatusStmt.run('error', msg.slice(0, 300), nowIso, teamId);
         const updated = getWebhookStmt.get(teamId) as TeamWebhookRow;
-        res.status(502).json({ ok: false, error: msg, webhook: serializeTeamWebhookRow(updated) });
+        res.status(500).json({ ok: false, error: msg, webhook: serializeTeamWebhookRow(updated) });
       }
     }
   );
@@ -1477,6 +1915,11 @@ export async function createAppServer(
       res.json({ ok: true });
     }
   );
+
+  // Explicit JSON 404 for unknown /api/* routes so they never fall through to Vite SPA HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'ไม่พบเส้นทาง API ที่เรียกใช้งาน' });
+  });
 
   // JSON error handler for /api/* routes (prevents Express HTML error pages on PayloadTooLargeError etc.)
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {

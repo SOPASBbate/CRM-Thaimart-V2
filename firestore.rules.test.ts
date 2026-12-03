@@ -302,8 +302,42 @@ assert.ok(mergedTeams.merged.includes('existing_team'));
 const unchangedTeams = mergeCaseMentionIds(['call', 'line_oa'], undefined, ['call']);
 assert.equal(unchangedTeams.added, false);
 
+// Verify FAQ Knowledge Base & FAQ Categories security rules (TL+ only for mutations)
+assert.match(rulesSource, /match \/faqs\/\{faqId\}/);
+assert.match(rulesSource, /function isValidFaqTags\(list\)/);
+assert.match(rulesSource, /function isValidFaqItem\(data, docId\)/);
+assert.match(rulesSource, /list\.size\(\) <= 12/);
+assert.match(rulesSource, /existing\(\)\.is_archived == false/);
+assert.match(rulesSource, /allow delete: if \(isAdmin\(\) \|\| isTL\(\)\) && isValidId\(faqId\);/);
+
+assert.match(rulesSource, /match \/faq_categories\/\{categoryId\}/);
+assert.match(rulesSource, /function isValidFaqCategory\(data, docId\)/);
+assert.match(rulesSource, /allow get: if isActiveUser\(\) && isValidId\(categoryId\) &&\s*\(isAdmin\(\) \|\| isTL\(\) \|\| existing\(\)\.is_archived == false\);/);
+assert.match(rulesSource, /allow list: if isActiveUser\(\) &&\s*\(isAdmin\(\) \|\| isTL\(\) \|\| existing\(\)\.is_archived == false\);/);
+assert.match(rulesSource, /allow create: if \(isAdmin\(\) \|\| isTL\(\)\) && isValidId\(categoryId\) &&\s*isValidFaqCategory\(incoming\(\), categoryId\)/);
+assert.match(rulesSource, /allow delete: if \(isAdmin\(\) \|\| isTL\(\)\) && isValidId\(categoryId\);/);
+assert.match(serviceSource, /subscribeFaqCategories[\s\S]*?where\('is_archived', '==', false\)/);
+
+// Verify authoritative TL+ role guard on FAQ & Category mutations in firestoreService.ts
+assert.match(serviceSource, /async function requireTlOrAdminUser\(/);
+assert.match(serviceSource, /createFaqCategoryDoc[\s\S]*?requireTlOrAdminUser\(currentUser\)/);
+assert.match(serviceSource, /createFaqCategoriesBatchDoc[\s\S]*?requireTlOrAdminUser\(currentUser\)/);
+assert.match(serviceSource, /deleteFaqCategoryDoc[\s\S]*?requireTlOrAdminUser\(currentUser\)/);
+assert.match(serviceSource, /deleteAllFaqCategoriesDoc[\s\S]*?requireTlOrAdminUser\(currentUser\)/);
+assert.match(serviceSource, /createFaqDoc[\s\S]*?requireTlOrAdminUser\(currentUser\)/);
+assert.match(serviceSource, /updateFaqDoc[\s\S]*?requireTlOrAdminUser\(currentUser\)/);
+assert.match(serviceSource, /deleteFaqDoc[\s\S]*?requireTlOrAdminUser\(currentUser\)/);
+
+import { parseFaqCategoriesInput } from './src/lib/faqService.ts';
+assert.deepEqual(parseFaqCategoriesInput('การชำระเงิน, จัดส่ง\nการชำระเงิน, เคลมสินค้า'), [
+  'การชำระเงิน',
+  'จัดส่ง',
+  'เคลมสินค้า',
+]);
+
 console.log(
-  'Verified all Firestore rule invariants, partial-update guards, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, and service guards.'
+  'Verified all Firestore rule invariants, partial-update guards, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, FAQ & Category rules, and TL+ service guards.'
 );
+
 
 

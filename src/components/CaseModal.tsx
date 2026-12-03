@@ -160,43 +160,6 @@ function computeOverdueStartIso(slaDueAt: string): string | null {
   return overdueDate.toISOString();
 }
 
-const CASE_TEMPLATES: Array<{
-  id: string;
-  label: string;
-  summary: string;
-  details: string;
-  slaDays: number;
-}> = [
-  {
-    id: 'delivery',
-    label: 'ติดตามพัสดุ / จัดส่ง',
-    summary: 'ลูกค้าติดตามสถานะการจัดส่ง / พัสดุล่าช้า',
-    details: 'เลขพัสดุ / คำสั่งซื้อ:\nขนส่งที่ให้บริการ:\nปัญหาที่พบ / วันที่ลูกค้าติดต่อ:',
-    slaDays: 1,
-  },
-  {
-    id: 'payment',
-    label: 'ชำระเงิน / คืนเงิน',
-    summary: 'ตรวจสอบรายการชำระเงิน / ขอคืนเงิน (Refund)',
-    details: 'เลขที่คำสั่งซื้อ / ธุรกรรม:\nยอดเงิน / ช่องทางชำระ:\nรายละเอียดที่ต้องตรวจสอบ:',
-    slaDays: 1,
-  },
-  {
-    id: 'account',
-    label: 'ข้อมูลร้านค้า / บัญชี',
-    summary: 'ขอแก้ไขข้อมูลบัญชี / ตั้งค่าร้านค้า',
-    details: 'รหัสร้านค้า / ชื่อบัญชี:\nข้อมูลเดิม -> ข้อมูลที่ต้องการเปลี่ยน:\nเอกสาร / หลักฐานยืนยัน:',
-    slaDays: 2,
-  },
-  {
-    id: 'tech',
-    label: 'ปัญหาการใช้งานระบบ',
-    summary: 'แจ้งปัญหาการใช้งาน / ระบบขัดข้อง',
-    details: 'เมนู / หน้าจอที่พบปัญหา:\nอุปกรณ์ / เบราว์เซอร์:\nขั้นตอนก่อนเกิดปัญหา:',
-    slaDays: 2,
-  },
-];
-
 const INTERNAL_NOTE_SNIPPETS: string[] = [
   'ติดต่อแจ้งความคืบหน้าลูกค้าแล้ว รอข้อมูลเพิ่มเติม',
   'ตรวจสอบข้อมูลเรียบร้อย กำลังประสานงานทีมที่เกี่ยวข้อง',
@@ -2030,28 +1993,6 @@ export const CaseModal: React.FC<CaseModalProps> = ({
 
                 {canEditOriginalDetails ? (
                   <>
-                    {isNew && (
-                      <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-center gap-2">
-                        <span className="text-xs font-medium text-slate-600 mr-1">
-                          เทมเพลตเปิดเคสด่วน:
-                        </span>
-                        {CASE_TEMPLATES.map((tpl) => (
-                          <button
-                            key={tpl.id}
-                            type="button"
-                            onClick={() => {
-                              setIssueSummary(tpl.summary);
-                              setDetails(tpl.details);
-                              setSlaDueInput(getDefaultSlaDate(tpl.slaDays));
-                            }}
-                            className="rounded-md border border-slate-300 bg-white hover:bg-blue-50 hover:border-blue-300 hover:text-blue-800 px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors cursor-pointer"
-                          >
-                            {tpl.label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
                     {duplicateExistingCase && (
                       <div
                         role="status"

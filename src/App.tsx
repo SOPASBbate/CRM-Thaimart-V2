@@ -3,6 +3,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import {
   AlertTriangle,
   ArrowRightLeft,
+  BookOpenText,
   CheckSquare,
   KeyRound,
   LayoutDashboard,
@@ -19,6 +20,7 @@ import { CaseModal } from './components/CaseModal.tsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { EscalationAlertModal } from './components/EscalationAlertModal.tsx';
+import { FaqView } from './components/FaqView.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { NoteNotificationBell } from './components/NoteNotificationBell.tsx';
 import { SlaAlertModal } from './components/SlaAlertModal.tsx';
@@ -40,6 +42,8 @@ import {
   resolveAuthenticatedUser,
   signOutFirebase,
   subscribeActiveUsers,
+  subscribeFaqCategories,
+  subscribeFaqs,
   subscribeIncomingEscalations,
   subscribeMyCaseAcks,
   subscribeMyNoteNotifications,
@@ -63,6 +67,8 @@ import type {
   CaseEscalation,
   CaseItem,
   CaseStatus,
+  FaqCategoryItem,
+  FaqItem,
   NoteNotification,
   Position,
   StaffEntry,
@@ -71,7 +77,7 @@ import type {
   UserPublic,
 } from './types.ts';
 
-type NavView = 'dashboard' | 'cases' | 'admin';
+type NavView = 'dashboard' | 'cases' | 'faq' | 'admin';
 
 export default function App() {
   const [checkingAuth, setCheckingAuth] = useState(true);
@@ -90,6 +96,10 @@ export default function App() {
   const [incomingEscalations, setIncomingEscalations] = useState<CaseEscalation[]>([]);
   const [rejectedEscalations, setRejectedEscalations] = useState<CaseEscalation[]>([]);
   const [noteNotifications, setNoteNotifications] = useState<NoteNotification[]>([]);
+  const [faqs, setFaqs] = useState<FaqItem[]>([]);
+  const [faqCategories, setFaqCategories] = useState<FaqCategoryItem[]>([]);
+  const [loadingFaqs, setLoadingFaqs] = useState(true);
+  const [loadingFaqCategories, setLoadingFaqCategories] = useState(true);
   const [loadingData, setLoadingData] = useState(true);
 
   // Live clock for real-time SLA countdowns & automatic SLA alert transitions
@@ -151,6 +161,7 @@ export default function App() {
     setIncomingEscalations([]);
     setRejectedEscalations([]);
     setNoteNotifications([]);
+    setFaqs([]);
     setTeams([]);
     setPositions([]);
     setActiveUsers([]);
@@ -317,6 +328,29 @@ export default function App() {
     if (currentUser.role === 'admin') {
       unsubs.push(subscribeStaffDirectory(setStaffList, onErr));
     }
+
+    setLoadingFaqs(true);
+    unsubs.push(
+      subscribeFaqs(
+        currentUser,
+        (items) => {
+          setFaqs(items);
+          setLoadingFaqs(false);
+        },
+        onErr
+      )
+    );
+
+    setLoadingFaqCategories(true);
+    unsubs.push(
+      subscribeFaqCategories(
+        (items) => {
+          setFaqCategories(items);
+          setLoadingFaqCategories(false);
+        },
+        onErr
+      )
+    );
 
     const ticker = setInterval(() => {
       setNowMs(Date.now());
@@ -569,6 +603,7 @@ export default function App() {
   const navItems: { id: NavView; label: string; icon: typeof LayoutDashboard }[] = [
     { id: 'dashboard', label: 'แดชบอร์ดติดตามเคส', icon: LayoutDashboard },
     { id: 'cases', label: 'รายการเคส To-Do', icon: CheckSquare },
+    { id: 'faq', label: 'คลังคำตอบ FAQ', icon: BookOpenText },
   ];
   if (currentUser.role === 'admin') {
     navItems.push({ id: 'admin', label: 'จัดการผู้ใช้และทีม', icon: Shield });
@@ -579,7 +614,9 @@ export default function App() {
       ? 'แดชบอร์ดติดตามเคส'
       : activeView === 'cases'
         ? 'รายการเคส To-Do'
-        : 'จัดการระบบ (Admin)';
+        : activeView === 'faq'
+          ? 'คลังคำตอบ FAQ'
+          : 'จัดการระบบ (Admin)';
 
   const userInitial = (currentUser.display_name || currentUser.username || 'U').trim().charAt(0).toUpperCase();
 
@@ -865,6 +902,17 @@ export default function App() {
               }}
               onQuickStatus={handleQuickStatus}
               onAcknowledgeOne={(item) => handleAcknowledgeOne(item)}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeView === 'faq' && (
+            <FaqView
+              currentUser={currentUser}
+              faqs={faqs}
+              faqCategories={faqCategories}
+              loading={loadingFaqs}
+              loadingCategories={loadingFaqCategories}
               onNotify={showToast}
             />
           )}

@@ -49,6 +49,8 @@ import type {
   CaseStatus,
   DashboardSummary,
   EscalationStatus,
+  FaqCategoryItem,
+  FaqItem,
   InternalNote,
   InternalNoteEditLog,
   NoteAttachment,
@@ -3103,3 +3105,411 @@ export async function deletePositionDoc(pos: Position, staffList: StaffEntry[]):
     handleFirestoreError(err, OperationType.DELETE, `positions/${pos.id}`)
   );
 }
+
+// ==================== CS FAQ KNOWLEDGE BASE ====================
+
+async function requireTlOrAdminUser(
+  currentUser: UserPublic
+): Promise<{ activeUid: string; authUser: UserPublic; actorName: string }> {
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
+    throw new Error('สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
+  }
+  const authUser = await fetchAuthoritativeUserProfile(activeUid, currentUser);
+  if (authUser.role !== 'admin' && authUser.role !== 'tl') {
+    throw new Error('เฉพาะหัวหน้าทีม (TL) ขึ้นไปเท่านั้นที่สามารถเพิ่ม แก้ไข หรือลบ FAQ และหมวดหมู่ได้');
+  }
+  const actorName = (authUser.display_name || authUser.username || 'Staff')
+    .trim()
+    .slice(0, 120);
+  return { activeUid, authUser, actorName };
+}
+
+function mapFaqCategorySnapshotDoc(id: string, data: Record<string, unknown>): FaqCategoryItem {
+  return {
+    id,
+    name: String(data.name ?? '').trim(),
+    is_archived: Boolean(data.is_archived),
+    created_by: String(data.created_by ?? ''),
+    created_by_name: String(data.created_by_name ?? ''),
+    created_at: timestampToIso(data.created_at),
+    updated_at: timestampToIso(data.updated_at),
+  };
+}
+
+export function subscribeFaqCategories(
+  onData: (items: FaqCategoryItem[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = 'faq_categories';
+  const q = query(collection(db, path), where('is_archived', '==', false));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => mapFaqCategorySnapshotDoc(d.id, d.data()))
+        .filter((item) => item.name.length > 0 && !item.is_archived);
+      list.sort((a, b) => a.name.localeCompare(b.name, 'th'));
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped as Error);
+      }
+    }
+  );
+}
+
+export async function createFaqCategoryDoc(
+  currentUser: UserPublic,
+  rawName: string,
+  existingCategories: FaqCategoryItem[]
+): Promise<string> {
+  const { activeUid, actorName } = await requireTlOrAdminUser(currentUser);
+  const name = rawName.trim().slice(0, 80);
+  if (!name) {
+    throw new Error('กรุณาระบุชื่อหมวดหมู่ FAQ');
+  }
+  if (existingCategories.some((c) => c.name.trim().toLowerCase() === name.toLowerCase())) {
+    throw new Error(`หมวดหมู่ "${name}" มีอยู่ในระบบแล้ว`);
+  }
+
+  const newRef = doc(collection(db, 'faq_categories'));
+  await setDoc(newRef, {
+    id: newRef.id,
+    name,
+    is_archived: false,
+    created_by: activeUid,
+    created_by_name: actorName,
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `faq_categories/${newRef.id}`));
+
+  return newRef.id;
+}
+
+export async function createFaqCategoriesBatchDoc(
+  currentUser: UserPublic,
+  rawNames: string[],
+  existingCategories: FaqCategoryItem[]
+): Promise<{ createdCount: number; skippedDuplicates: string[] }> {
+  const { activeUid, actorName } = await requireTlOrAdminUser(currentUser);
+  const existingSet = new Set(
+    existingCategories.map((c) => c.name.trim().toLowerCase()).filter(Boolean)
+  );
+  const seenNew = new Set<string>();
+  const toCreate: string[] = [];
+  const skippedDuplicates: string[] = [];
+
+  for (const raw of rawNames) {
+    const clean = raw.trim().slice(0, 80);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (existingSet.has(key) || seenNew.has(key)) {
+      skippedDuplicates.push(clean);
+      continue;
+    }
+    seenNew.add(key);
+    toCreate.push(clean);
+  }
+
+  if (toCreate.length === 0) {
+    if (skippedDuplicates.length > 0) {
+      throw new Error(`หมวดหมู่ทั้งหมดที่มีการระบุ (${skippedDuplicates.join(', ')}) มีอยู่ในระบบแล้ว`);
+    }
+    throw new Error('กรุณาระบุชื่อหมวดหมู่ FAQ อย่างน้อย 1 รายการ');
+  }
+
+  for (let i = 0; i < toCreate.length; i += 400) {
+    const batch = writeBatch(db);
+    for (const name of toCreate.slice(i, i + 400)) {
+      const newRef = doc(collection(db, 'faq_categories'));
+      batch.set(newRef, {
+        id: newRef.id,
+        name,
+        is_archived: false,
+        created_by: activeUid,
+        created_by_name: actorName,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+    await batch
+      .commit()
+      .catch((err) => handleFirestoreError(err, OperationType.WRITE, 'faq_categories'));
+  }
+
+  return { createdCount: toCreate.length, skippedDuplicates };
+}
+
+export async function deleteFaqCategoryDoc(
+  currentUser: UserPublic,
+  categoryId: string
+): Promise<void> {
+  await requireTlOrAdminUser(currentUser);
+  const cleanId = categoryId.trim();
+  if (!cleanId || !VALID_ID_RE.test(cleanId)) {
+    throw new Error('รหัสหมวดหมู่ไม่ถูกต้อง');
+  }
+  await deleteDoc(doc(db, 'faq_categories', cleanId)).catch((err) =>
+    handleFirestoreError(err, OperationType.DELETE, `faq_categories/${cleanId}`)
+  );
+}
+
+export async function deleteAllFaqCategoriesDoc(
+  currentUser: UserPublic,
+  fallbackCategories: FaqCategoryItem[] = []
+): Promise<number> {
+  await requireTlOrAdminUser(currentUser);
+  const snap = await getDocs(
+    query(collection(db, 'faq_categories'), where('is_archived', '==', false))
+  ).catch(() => null);
+  const refs = snap
+    ? snap.docs.map((d) => d.ref)
+    : fallbackCategories.map((c) => doc(db, 'faq_categories', c.id));
+
+  if (refs.length === 0) return 0;
+
+  for (let i = 0; i < refs.length; i += 400) {
+    const batch = writeBatch(db);
+    for (const ref of refs.slice(i, i + 400)) {
+      batch.delete(ref);
+    }
+    await batch
+      .commit()
+      .catch((err) => handleFirestoreError(err, OperationType.DELETE, 'faq_categories'));
+  }
+
+  return refs.length;
+}
+
+function sanitizeFaqTagsForWrite(rawTags: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tag of rawTags) {
+    const clean = String(tag ?? '').trim().slice(0, 60);
+    if (!clean || seen.has(clean.toLowerCase())) continue;
+    seen.add(clean.toLowerCase());
+    out.push(clean);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function mapFaqSnapshotDoc(id: string, data: Record<string, unknown>): FaqItem {
+  const rawTags = Array.isArray(data.tags)
+    ? data.tags
+        .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        .map((t) => t.trim().slice(0, 60))
+        .slice(0, 12)
+    : [];
+  return {
+    id,
+    title: String(data.title ?? ''),
+    category: String(data.category ?? 'ทั่วไป'),
+    tags: rawTags,
+    master_answer: String(data.master_answer ?? ''),
+    key_facts: String(data.key_facts ?? ''),
+    internal_note: String(data.internal_note ?? ''),
+    is_pinned: Boolean(data.is_pinned),
+    is_archived: Boolean(data.is_archived),
+    created_by: String(data.created_by ?? ''),
+    created_by_name: String(data.created_by_name ?? ''),
+    updated_by: String(data.updated_by ?? ''),
+    updated_by_name: String(data.updated_by_name ?? ''),
+    created_at: timestampToIso(data.created_at),
+    updated_at: timestampToIso(data.updated_at),
+  };
+}
+
+export function subscribeFaqs(
+  currentUser: UserPublic,
+  onData: (items: FaqItem[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = 'faqs';
+  const targetQuery =
+    currentUser.role === 'admin' || currentUser.role === 'tl'
+      ? collection(db, path)
+      : query(collection(db, path), where('is_archived', '==', false));
+
+  return onSnapshot(
+    targetQuery,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) => mapFaqSnapshotDoc(d.id, d.data()));
+      list.sort((a, b) => {
+        if (a.is_pinned !== b.is_pinned) return a.is_pinned ? -1 : 1;
+        return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+      });
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped as Error);
+      }
+    }
+  );
+}
+
+export interface UpsertFaqInput {
+  title: string;
+  category: string;
+  tags: string[];
+  master_answer: string;
+  key_facts: string;
+  internal_note: string;
+  is_pinned: boolean;
+  is_archived?: boolean;
+}
+
+export async function createFaqDoc(currentUser: UserPublic, input: UpsertFaqInput): Promise<string> {
+  const { activeUid, actorName } = await requireTlOrAdminUser(currentUser);
+  const title = input.title.trim().slice(0, 200);
+  const category = input.category.trim().slice(0, 80);
+  const masterAnswer = input.master_answer.trim().slice(0, 4000);
+  const keyFacts = input.key_facts.trim().slice(0, 1000);
+  const internalNote = input.internal_note.trim().slice(0, 1500);
+  const tags = sanitizeFaqTagsForWrite(input.tags);
+
+  if (!title) throw new Error('กรุณาระบุหัวข้อหรือคำถามหลักของ FAQ');
+  if (!category) throw new Error('กรุณาเลือกหมวดหมู่ของ FAQ (หรือเพิ่มหมวดหมู่ก่อน)');
+  if (!masterAnswer) throw new Error('กรุณาระบุคำตอบมาตรฐานสำหรับส่งลูกค้า');
+
+  const newRef = doc(collection(db, 'faqs'));
+  await setDoc(newRef, {
+    id: newRef.id,
+    title,
+    category,
+    tags,
+    master_answer: masterAnswer,
+    key_facts: keyFacts,
+    internal_note: internalNote,
+    is_pinned: Boolean(input.is_pinned),
+    is_archived: false,
+    created_by: activeUid,
+    created_by_name: actorName,
+    updated_by: activeUid,
+    updated_by_name: actorName,
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  }).catch((err) => handleFirestoreError(err, OperationType.CREATE, `faqs/${newRef.id}`));
+
+  return newRef.id;
+}
+
+export async function updateFaqDoc(
+  currentUser: UserPublic,
+  faq: FaqItem,
+  input: UpsertFaqInput
+): Promise<void> {
+  const { activeUid, actorName } = await requireTlOrAdminUser(currentUser);
+  const title = input.title.trim().slice(0, 200);
+  const category = input.category.trim().slice(0, 80);
+  const masterAnswer = input.master_answer.trim().slice(0, 4000);
+  const keyFacts = input.key_facts.trim().slice(0, 1000);
+  const internalNote = input.internal_note.trim().slice(0, 1500);
+  const tags = sanitizeFaqTagsForWrite(input.tags);
+
+  if (!title) throw new Error('กรุณาระบุหัวข้อหรือคำถามหลักของ FAQ');
+  if (!category) throw new Error('กรุณาเลือกหมวดหมู่ของ FAQ');
+  if (!masterAnswer) throw new Error('กรุณาระบุคำตอบมาตรฐานสำหรับส่งลูกค้า');
+
+  await updateDoc(doc(db, 'faqs', faq.id), {
+    title,
+    category,
+    tags,
+    master_answer: masterAnswer,
+    key_facts: keyFacts,
+    internal_note: internalNote,
+    is_pinned: Boolean(input.is_pinned),
+    is_archived: input.is_archived ?? faq.is_archived,
+    updated_by: activeUid,
+    updated_by_name: actorName,
+    updated_at: serverTimestamp(),
+  }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, `faqs/${faq.id}`));
+}
+
+export async function toggleFaqPinDoc(currentUser: UserPublic, faq: FaqItem): Promise<void> {
+  const { activeUid, actorName } = await requireTlOrAdminUser(currentUser);
+  await updateDoc(doc(db, 'faqs', faq.id), {
+    is_pinned: !faq.is_pinned,
+    updated_by: activeUid,
+    updated_by_name: actorName,
+    updated_at: serverTimestamp(),
+  }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, `faqs/${faq.id}`));
+}
+
+export async function deleteFaqDoc(currentUser: UserPublic, faqId: string): Promise<void> {
+  await requireTlOrAdminUser(currentUser);
+  await deleteDoc(doc(db, 'faqs', faqId)).catch((err) =>
+    handleFirestoreError(err, OperationType.DELETE, `faqs/${faqId}`)
+  );
+}
+
+export async function seedSampleFaqsDoc(
+  currentUser: UserPublic,
+  samples: Array<{
+    title: string;
+    category: string;
+    tags: string[];
+    master_answer: string;
+    key_facts: string;
+    internal_note: string;
+    is_pinned: boolean;
+  }>,
+  existingCategories: FaqCategoryItem[] = []
+): Promise<number> {
+  const { activeUid, actorName } = await requireTlOrAdminUser(currentUser);
+  const existingCatNames = new Set(
+    existingCategories.map((c) => c.name.trim().toLowerCase()).filter(Boolean)
+  );
+  const batch = writeBatch(db);
+  let count = 0;
+
+  for (const item of samples.slice(0, 10)) {
+    const cleanCat = item.category.trim().slice(0, 80);
+    if (cleanCat && !existingCatNames.has(cleanCat.toLowerCase())) {
+      existingCatNames.add(cleanCat.toLowerCase());
+      const catRef = doc(collection(db, 'faq_categories'));
+      batch.set(catRef, {
+        id: catRef.id,
+        name: cleanCat,
+        is_archived: false,
+        created_by: activeUid,
+        created_by_name: actorName,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+
+    const newRef = doc(collection(db, 'faqs'));
+    batch.set(newRef, {
+      id: newRef.id,
+      title: item.title.trim().slice(0, 200),
+      category: cleanCat,
+      tags: sanitizeFaqTagsForWrite(item.tags),
+      master_answer: item.master_answer.trim().slice(0, 4000),
+      key_facts: item.key_facts.trim().slice(0, 1000),
+      internal_note: item.internal_note.trim().slice(0, 1500),
+      is_pinned: Boolean(item.is_pinned),
+      is_archived: false,
+      created_by: activeUid,
+      created_by_name: actorName,
+      updated_by: activeUid,
+      updated_by_name: actorName,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+    count += 1;
+  }
+
+  await batch
+    .commit()
+    .catch((err) => handleFirestoreError(err, OperationType.WRITE, 'faqs'));
+  return count;
+}
+
