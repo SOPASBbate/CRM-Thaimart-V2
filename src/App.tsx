@@ -863,6 +863,7 @@ export default function App() {
                 setEditingCase(item);
                 setCaseModalOpen(true);
               }}
+              onQuickStatus={handleQuickStatus}
               onAcknowledgeOne={(item) => handleAcknowledgeOne(item)}
               onNotify={showToast}
             />
@@ -895,6 +896,7 @@ export default function App() {
         onAcceptEscalation={handleAcceptEscalation}
         onRejectEscalation={handleRejectEscalation}
         onAcknowledgeRejectedEscalation={handleAcknowledgeRejectedEscalation}
+        onSwitchToCase={(item) => setEditingCase(item)}
         onClose={() => {
           setCaseModalOpen(false);
           setEditingCase(null);

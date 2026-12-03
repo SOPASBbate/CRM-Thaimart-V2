@@ -5,11 +5,13 @@ import {
   Check,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Paperclip,
   Plus,
   RotateCcw,
   Search,
+  UserCheck,
   X,
 } from 'lucide-react';
 import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
@@ -29,6 +31,11 @@ import type { CaseItem, CaseStatus, Team, UserPublic } from '../types.ts';
 
 type CaseSortOrder = 'sla_asc' | 'sla_desc' | 'updated_desc';
 
+function escapeCsvCell(raw: string): string {
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 interface CaseListViewProps {
   currentUser: UserPublic;
   cases: CaseItem[];
@@ -45,6 +52,7 @@ interface CaseListViewProps {
   onSearchChange: (val: string) => void;
   onCreateCase: () => void;
   onInspectCase: (item: CaseItem) => void;
+  onQuickStatus: (item: CaseItem, nextStatus: CaseStatus) => Promise<void>;
   onAcknowledgeOne: (item: CaseItem) => Promise<void>;
   onNotify: (message: string, tone?: 'success' | 'info' | 'error') => void;
 }
@@ -65,11 +73,14 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
   onSearchChange,
   onCreateCase,
   onInspectCase,
+  onQuickStatus,
   onAcknowledgeOne,
   onNotify,
 }) => {
   const isAgent = currentUser.role === 'agent';
+  const [myCasesOnly, setMyCasesOnly] = useState(false);
   const [busyAckId, setBusyAckId] = useState<string | null>(null);
+  const [busyStatusId, setBusyStatusId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sortOrder, setSortOrder] = useState<CaseSortOrder>('sla_asc');
   const [ackError, setAckError] = useState<string | null>(null);
@@ -112,6 +123,20 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
     }
   };
 
+  const handleRowStatusChange = async (item: CaseItem, nextStatus: CaseStatus) => {
+    if (busyStatusId || item.status === nextStatus) return;
+    setAckError(null);
+    setBusyStatusId(item.id);
+    try {
+      await onQuickStatus(item, nextStatus);
+      onNotify(`อัปเดตเคส ${item.case_no} เป็น "${getStatusLabel(nextStatus)}" แล้ว`, 'success');
+    } catch (err) {
+      setAckError(formatActionErrorMessage(err, 'ไม่สามารถอัปเดตสถานะเคสได้'));
+    } finally {
+      setBusyStatusId(null);
+    }
+  };
+
   const handleCopyCaseNo = async (id: string, label: string) => {
     try {
       await navigator.clipboard.writeText(label);
@@ -125,8 +150,20 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
     }
   };
 
+  const myOpenCount = cases.filter(
+    (c) =>
+      c.status !== 'done' &&
+      (c.assignee_id === currentUser.uid || (c.mentioned_user_ids ?? []).includes(currentUser.uid))
+  ).length;
+
   const filtered = cases
     .filter((c) => {
+      if (myCasesOnly) {
+        const mine =
+          c.assignee_id === currentUser.uid ||
+          (c.mentioned_user_ids ?? []).includes(currentUser.uid);
+        if (!mine) return false;
+      }
       if (statusFilter !== 'all' && c.status !== statusFilter) return false;
       if (!isAgent && teamFilter !== null && c.team_id !== teamFilter) return false;
       const liveSla = computeLiveSlaState(c.sla_due_at, c.status, nowMs);
@@ -157,13 +194,72 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
       return toLocalDateInput(a.sla_due_at).localeCompare(toLocalDateInput(b.sla_due_at));
     });
 
+  const handleExportCsv = () => {
+    if (filtered.length === 0) {
+      onNotify('ไม่มีรายการเคสให้ส่งออกตามตัวกรองปัจจุบัน', 'info');
+      return;
+    }
+
+    const headers = [
+      'เลขเคส',
+      'ลิงก์เคส',
+      'หัวข้อปัญหา',
+      'รายละเอียด',
+      'สถานะงาน',
+      'สถานะ SLA',
+      'วันครบกำหนด SLA',
+      'ทีม / แผนก',
+      'ผู้รับเรื่อง',
+      'วันที่สร้าง',
+      'วันที่ปิดเคส',
+    ];
+
+    const lines = [
+      headers.map(escapeCsvCell).join(','),
+      ...filtered.map((item) => {
+        const liveSla = computeLiveSlaState(item.sla_due_at, item.status, nowMs);
+        const linkDisplay = resolveCaseLinkDisplay(item.case_no, item.case_url);
+        return [
+          linkDisplay.label,
+          linkDisplay.url ?? item.case_url ?? '',
+          item.issue_summary,
+          item.details ?? '',
+          getStatusLabel(item.status),
+          getSlaLabel(liveSla),
+          toLocalDateInput(item.sla_due_at),
+          item.team_name,
+          item.assignee_name,
+          toLocalDateInput(item.created_at),
+          item.resolved_at ? toLocalDateInput(item.resolved_at) : '',
+        ]
+          .map((v) => escapeCsvCell(String(v)))
+          .join(',');
+      }),
+    ];
+
+    const csvContent = '\uFEFF' + lines.join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const today = toLocalDateInput(Date.now()) || 'export';
+    link.href = url;
+    link.download = `crm-cases-${today}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onNotify(`ส่งออกรายงาน CSV จำนวน ${filtered.length} เคสเรียบร้อยแล้ว`, 'success');
+  };
+
   const hasActiveFilters =
+    myCasesOnly ||
     statusFilter !== 'all' ||
     slaFilter !== 'all' ||
     (!isAgent && teamFilter !== null) ||
     searchQuery.trim() !== '';
 
   const resetAllFilters = () => {
+    setMyCasesOnly(false);
     onStatusFilterChange('all');
     onSlaFilterChange('all');
     onTeamFilterChange(null);
@@ -191,42 +287,69 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onCreateCase}
-          className="crm-btn-interactive inline-flex items-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Plus className="w-4 h-4 shrink-0" />
-          <span>เปิดเคสใหม่</span>
-        </button>
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={filtered.length === 0}
+            className="crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 px-3.5 py-2 text-xs font-medium text-slate-700 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span>ส่งออก CSV</span>
+          </button>
+          <button
+            type="button"
+            onClick={onCreateCase}
+            className="crm-btn-interactive inline-flex items-center gap-2 rounded-lg bg-blue-700 hover:bg-blue-800 px-4 py-2 text-sm font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4 shrink-0" />
+            <span>เปิดเคสใหม่</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter & Search Toolbar */}
       <div className="bg-white border border-slate-200 crm-surface-card rounded-xl p-4 space-y-3">
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-          {/* Segmented Status Tabs */}
-          <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
-            {(
-              [
-                { id: 'all', label: 'ทั้งหมด' },
-                { id: 'todo', label: 'รอดำเนินการ' },
-                { id: 'in_progress', label: 'กำลังดำเนินการ' },
-                { id: 'done', label: 'ปิดเคสแล้ว' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => onStatusFilterChange(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-                  statusFilter === tab.id
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Segmented Status Tabs */}
+            <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              {(
+                [
+                  { id: 'all', label: 'ทั้งหมด' },
+                  { id: 'todo', label: 'รอดำเนินการ' },
+                  { id: 'in_progress', label: 'กำลังดำเนินการ' },
+                  { id: 'done', label: 'ปิดเคสแล้ว' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => onStatusFilterChange(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                    statusFilter === tab.id
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setMyCasesOnly((prev) => !prev)}
+              aria-pressed={myCasesOnly}
+              className={`crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
+                myCasesOnly
+                  ? 'border-blue-600 bg-blue-50 text-blue-800'
+                  : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+              }`}
+            >
+              <UserCheck className="w-3.5 h-3.5 shrink-0" />
+              <span className="tabular-nums">งานของฉัน ({myOpenCount})</span>
+            </button>
           </div>
 
           <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 flex-1 justify-end">
@@ -437,8 +560,26 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
                             )}
                           </button>
                         </div>
-                        <div className="text-xs text-slate-500 mt-1">
-                          {getStatusLabel(item.status)}
+                        <div className="mt-1.5">
+                          <select
+                            aria-label={`เปลี่ยนสถานะเคส ${caseLink.label}`}
+                            value={item.status}
+                            disabled={busyStatusId !== null}
+                            onChange={(e) =>
+                              void handleRowStatusChange(item, e.target.value as CaseStatus)
+                            }
+                            className={`rounded-md border px-2 py-1 text-[11px] font-medium focus:border-blue-600 focus:outline-none cursor-pointer disabled:opacity-60 ${
+                              item.status === 'done'
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                : item.status === 'in_progress'
+                                  ? 'border-blue-200 bg-blue-50 text-blue-800'
+                                  : 'border-slate-200 bg-slate-50 text-slate-700'
+                            }`}
+                          >
+                            <option value="todo">รอดำเนินการ</option>
+                            <option value="in_progress">กำลังดำเนินการ</option>
+                            <option value="done">ปิดเคสแล้ว</option>
+                          </select>
                         </div>
                       </td>
 

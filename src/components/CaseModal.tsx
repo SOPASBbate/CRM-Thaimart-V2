@@ -96,6 +96,7 @@ interface CaseModalProps {
   onAcceptEscalation: (esc: CaseEscalation) => Promise<void>;
   onRejectEscalation: (esc: CaseEscalation, reason: string) => Promise<void>;
   onAcknowledgeRejectedEscalation: (esc: CaseEscalation) => Promise<void>;
+  onSwitchToCase?: (item: CaseItem) => void;
   onClose: () => void;
 }
 
@@ -159,6 +160,50 @@ function computeOverdueStartIso(slaDueAt: string): string | null {
   return overdueDate.toISOString();
 }
 
+const CASE_TEMPLATES: Array<{
+  id: string;
+  label: string;
+  summary: string;
+  details: string;
+  slaDays: number;
+}> = [
+  {
+    id: 'delivery',
+    label: 'ติดตามพัสดุ / จัดส่ง',
+    summary: 'ลูกค้าติดตามสถานะการจัดส่ง / พัสดุล่าช้า',
+    details: 'เลขพัสดุ / คำสั่งซื้อ:\nขนส่งที่ให้บริการ:\nปัญหาที่พบ / วันที่ลูกค้าติดต่อ:',
+    slaDays: 1,
+  },
+  {
+    id: 'payment',
+    label: 'ชำระเงิน / คืนเงิน',
+    summary: 'ตรวจสอบรายการชำระเงิน / ขอคืนเงิน (Refund)',
+    details: 'เลขที่คำสั่งซื้อ / ธุรกรรม:\nยอดเงิน / ช่องทางชำระ:\nรายละเอียดที่ต้องตรวจสอบ:',
+    slaDays: 1,
+  },
+  {
+    id: 'account',
+    label: 'ข้อมูลร้านค้า / บัญชี',
+    summary: 'ขอแก้ไขข้อมูลบัญชี / ตั้งค่าร้านค้า',
+    details: 'รหัสร้านค้า / ชื่อบัญชี:\nข้อมูลเดิม -> ข้อมูลที่ต้องการเปลี่ยน:\nเอกสาร / หลักฐานยืนยัน:',
+    slaDays: 2,
+  },
+  {
+    id: 'tech',
+    label: 'ปัญหาการใช้งานระบบ',
+    summary: 'แจ้งปัญหาการใช้งาน / ระบบขัดข้อง',
+    details: 'เมนู / หน้าจอที่พบปัญหา:\nอุปกรณ์ / เบราว์เซอร์:\nขั้นตอนก่อนเกิดปัญหา:',
+    slaDays: 2,
+  },
+];
+
+const INTERNAL_NOTE_SNIPPETS: string[] = [
+  'ติดต่อแจ้งความคืบหน้าลูกค้าแล้ว รอข้อมูลเพิ่มเติม',
+  'ตรวจสอบข้อมูลเรียบร้อย กำลังประสานงานทีมที่เกี่ยวข้อง',
+  'ขอขยายเวลา SLA เพื่อตรวจสอบเชิงลึกเพิ่มเติม',
+  'ดำเนินการแก้ไขให้ลูกค้าเรียบร้อย พร้อมปิดเคส',
+];
+
 export const CaseModal: React.FC<CaseModalProps> = ({
   open,
   editingCase,
@@ -173,6 +218,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
   onAcceptEscalation,
   onRejectEscalation,
   onAcknowledgeRejectedEscalation,
+  onSwitchToCase,
   onClose,
 }) => {
   const activeCase = editingCase
@@ -502,6 +548,20 @@ export const CaseModal: React.FC<CaseModalProps> = ({
     if (!activeCase) return null;
     return rejectedEscalations.find((e) => e.case_id === activeCase.id) ?? null;
   }, [activeCase, rejectedEscalations]);
+
+  const duplicateExistingCase = useMemo(() => {
+    if (!isNew) return null;
+    const normNo = caseNo.trim().toLowerCase();
+    const normUrl = caseUrl.trim().toLowerCase();
+    if (!normNo && !normUrl) return null;
+    return (
+      existingCases.find((c) => {
+        if (normNo && c.case_no.trim().toLowerCase() === normNo) return true;
+        if (normUrl && (c.case_url ?? '').trim().toLowerCase() === normUrl) return true;
+        return false;
+      }) ?? null
+    );
+  }, [isNew, caseNo, caseUrl, existingCases]);
 
   const mentionCandidates = useMemo(() => {
     if (!mentionMenu) return [];
@@ -1970,6 +2030,57 @@ export const CaseModal: React.FC<CaseModalProps> = ({
 
                 {canEditOriginalDetails ? (
                   <>
+                    {isNew && (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-medium text-slate-600 mr-1">
+                          เทมเพลตเปิดเคสด่วน:
+                        </span>
+                        {CASE_TEMPLATES.map((tpl) => (
+                          <button
+                            key={tpl.id}
+                            type="button"
+                            onClick={() => {
+                              setIssueSummary(tpl.summary);
+                              setDetails(tpl.details);
+                              setSlaDueInput(getDefaultSlaDate(tpl.slaDays));
+                            }}
+                            className="rounded-md border border-slate-300 bg-white hover:bg-blue-50 hover:border-blue-300 hover:text-blue-800 px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors cursor-pointer"
+                          >
+                            {tpl.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {duplicateExistingCase && (
+                      <div
+                        role="status"
+                        className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <div className="font-semibold">
+                              พบเคสที่เลขเคสหรือลิงก์ซ้ำในระบบแล้ว ({duplicateExistingCase.case_no})
+                            </div>
+                            <div className="text-amber-800 truncate mt-0.5">
+                              {duplicateExistingCase.issue_summary} · ทีม{' '}
+                              {duplicateExistingCase.team_name} ({duplicateExistingCase.assignee_name})
+                            </div>
+                          </div>
+                        </div>
+                        {onSwitchToCase && (
+                          <button
+                            type="button"
+                            onClick={() => onSwitchToCase(duplicateExistingCase)}
+                            className="rounded-lg border border-amber-400 bg-white hover:bg-amber-100 px-3 py-1.5 text-xs font-semibold text-amber-900 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            เปิดดูเคสนี้
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div>
                         <label htmlFor="case-no" className="block text-sm font-medium text-slate-700 mb-1.5">
@@ -2869,6 +2980,23 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                           พิมพ์ <span className="font-mono font-semibold text-indigo-700">@ชื่อทีม</span> หรือ{' '}
                           <span className="font-mono font-semibold text-indigo-700">@ชื่อ</span> เพื่อแท็กเข้าเคส
                         </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 mb-2">
+                        {INTERNAL_NOTE_SNIPPETS.map((snippet) => (
+                          <button
+                            key={snippet}
+                            type="button"
+                            onClick={() => {
+                              setNewNoteContent((prev) =>
+                                prev.trim() ? `${prev.trimEnd()}\n${snippet}` : snippet
+                              );
+                              newNoteTextareaRef.current?.focus();
+                            }}
+                            className="rounded-md border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-300 hover:text-blue-800 px-2 py-1 text-[11px] font-medium text-slate-600 transition-colors cursor-pointer"
+                          >
+                            + {snippet}
+                          </button>
+                        ))}
                       </div>
                       <div className="relative">
                         <textarea
