@@ -450,6 +450,10 @@
           "type": "array",
           "description": "Team IDs @mentioned in this case's internal notes so all active members of those teams can view and participate."
         },
+        "activity_logs_initialized": {
+          "type": "boolean",
+          "description": "True when the case records persistent append-only activity logs from creation."
+        },
         "created_at": {
           "type": "string",
           "format": "date-time"
@@ -1200,6 +1204,115 @@
         "created_at",
         "updated_at"
       ]
+    },
+    "CaseActivityLog": {
+      "title": "CaseActivityLog",
+      "description": "Append-only immutable case audit log tracking creation, status changes, SLA updates, reassignments, case edits, internal notes, escalations, and SLA acknowledgments. Only Admin may delete.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "case_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "action_type": {
+          "type": "string",
+          "enum": [
+            "case_created",
+            "status_changed",
+            "sla_changed",
+            "assignee_changed",
+            "case_edited",
+            "note_created",
+            "note_edited",
+            "note_deleted",
+            "escalation_sent",
+            "escalation_accepted",
+            "escalation_rejected",
+            "escalation_reject_acked",
+            "sla_acknowledged"
+          ]
+        },
+        "actor_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actor_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "actor_role": {
+          "type": "string",
+          "enum": ["admin", "tl", "agent"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "changes": {
+          "type": "array",
+          "description": "Structured before/after field diffs (up to 8 entries per log).",
+          "items": {
+            "type": "object",
+            "properties": {
+              "field": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "old_value": {
+                "type": "string",
+                "maxLength": 4000
+              },
+              "new_value": {
+                "type": "string",
+                "maxLength": 4000
+              }
+            },
+            "required": ["field", "label", "old_value", "new_value"]
+          }
+        },
+        "source_ref_id": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "case_id",
+        "action_type",
+        "actor_id",
+        "actor_name",
+        "actor_role",
+        "title",
+        "summary",
+        "changes",
+        "created_at"
+      ]
     }
   },
   "firestore": {
@@ -1242,6 +1355,10 @@
     "/cases/{caseId}": {
       "schema": { "$ref": "#/entities/CaseRecord" },
       "description": "Customer support cases and SLA deadlines."
+    },
+    "/cases/{caseId}/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/CaseActivityLog" },
+      "description": "Append-only immutable case audit logs (deletable only by Admin)."
     },
     "/cases/{caseId}/acknowledgments/{ackId}": {
       "schema": { "$ref": "#/entities/CaseAcknowledgment" },

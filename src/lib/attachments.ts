@@ -107,34 +107,156 @@ function inferClientMimeAndKind(file: File): {
   return { safeName, mimeType, kind };
 }
 
-function parseErrorFromResponse(status: number, bodyText: string, contentType: string | null): string {
+export type AttachmentUploadErrorKind =
+  | 'auth'
+  | 'session'
+  | 'forbidden'
+  | 'method_not_allowed'
+  | 'too_large'
+  | 'warmup'
+  | 'missing_endpoint'
+  | 'server'
+  | 'network'
+  | 'other';
+
+export interface ClassifiedUploadError {
+  kind: AttachmentUploadErrorKind;
+  retryable: boolean;
+  message: string;
+}
+
+export function isWarmupHtmlResponse(bodyText: string, contentType: string | null): boolean {
+  if (!bodyText) return false;
+  const trimmed = bodyText.trimStart();
+  if (!trimmed.startsWith('<')) return false;
+  if (contentType && !contentType.toLowerCase().includes('text/html') && !trimmed.startsWith('<!doctype')) {
+    return false;
+  }
+  return /Starting Server/i.test(bodyText) || /\/warmup\.html/i.test(bodyText);
+}
+
+export function isSessionRedirectResponse(
+  bodyText: string,
+  responseUrl?: string
+): boolean {
+  if (responseUrl && /\/__cookie_check\.html|applet-auth-bridge/i.test(responseUrl)) {
+    return true;
+  }
+  const trimmed = (bodyText || '').trimStart();
+  if (!trimmed.startsWith('<')) return false;
+  return /__cookie_check|applet-auth-bridge|cookie_check/i.test(bodyText);
+}
+
+export function classifyAttachmentUploadError(
+  status: number,
+  bodyText: string,
+  contentType: string | null,
+  responseUrl?: string
+): ClassifiedUploadError {
   try {
     const parsed = JSON.parse(bodyText || '{}') as { error?: string };
-    if (parsed.error) return parsed.error;
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      const msg = parsed.error.trim();
+      if (status === 401) return { kind: 'auth', retryable: false, message: msg };
+      if (status === 403) return { kind: 'forbidden', retryable: false, message: msg };
+      if (status === 405) return { kind: 'method_not_allowed', retryable: false, message: msg };
+      if (status === 413) return { kind: 'too_large', retryable: false, message: msg };
+      if (status === 404) return { kind: 'missing_endpoint', retryable: false, message: msg };
+      if (status >= 500) return { kind: 'server', retryable: status === 502 || status === 503 || status === 504, message: msg };
+      return { kind: 'other', retryable: false, message: msg };
+    }
   } catch {
     // non-JSON response (HTML from proxy/static host)
   }
+
+  if (status === 0) {
+    return {
+      kind: 'network',
+      retryable: true,
+      message: 'การเชื่อมต่ออัปโหลดไฟล์ขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง',
+    };
+  }
+
+  if (isSessionRedirectResponse(bodyText, responseUrl)) {
+    return {
+      kind: 'session',
+      retryable: false,
+      message: 'เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บ (Refresh) แล้วลองอัปโหลดใหม่อีกครั้ง',
+    };
+  }
+
+  if (
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    isWarmupHtmlResponse(bodyText, contentType)
+  ) {
+    return {
+      kind: 'warmup',
+      retryable: true,
+      message: 'เซิร์ฟเวอร์กำลังเริ่มระบบใหม่ชั่วคราว กรุณารอสักครู่แล้วลองอัปโหลดใหม่อีกครั้ง',
+    };
+  }
+
   if (status === 401) {
-    return 'สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง';
+    return {
+      kind: 'auth',
+      retryable: false,
+      message: 'สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง',
+    };
   }
-  if (status === 403 && bodyText.trimStart().startsWith('<')) {
-    return 'เซสชันหมดอายุหรือถูกปฏิเสธการเข้าถึง กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง';
+
+  if (status === 403) {
+    return {
+      kind: 'forbidden',
+      retryable: false,
+      message: bodyText.trimStart().startsWith('<')
+        ? 'เซสชันหมดอายุหรือถูกปฏิเสธการเข้าถึง กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง'
+        : 'บัญชีของคุณยังไม่มีสิทธิ์อัปโหลดไฟล์ในระบบ',
+    };
   }
+
   if (status === 405) {
-    return 'ไม่พบบริการรับอัปโหลดไฟล์ในโหมดนี้ (HTTP 405) กรุณารีเฟรชหน้าเว็บแล้วลองใหม่';
+    return {
+      kind: 'method_not_allowed',
+      retryable: false,
+      message: 'ไม่พบบริการรับอัปโหลดไฟล์ในโหมดนี้ (HTTP 405) กรุณารีเฟรชหน้าเว็บแล้วลองใหม่',
+    };
   }
+
   if (status === 413) {
-    return 'ไฟล์มีขนาดเกินขีดจำกัดการส่งต่อครั้ง';
+    return {
+      kind: 'too_large',
+      retryable: false,
+      message: 'ไฟล์มีขนาดเกินขีดจำกัดการส่งต่อครั้ง',
+    };
   }
-  if (status === 404 || (contentType && contentType.includes('text/html') && status === 200)) {
-    return 'ไม่พบบริการรับอัปโหลดไฟล์บนเซิร์ฟเวอร์ (/api/attachments)';
+
+  if (status === 404 || (contentType && contentType.toLowerCase().includes('text/html') && status === 200)) {
+    return {
+      kind: 'missing_endpoint',
+      retryable: false,
+      message:
+        'ไม่พบบริการรับอัปโหลดไฟล์บนเซิร์ฟเวอร์ (/api/attachments) — กรุณาใช้งานผ่านเซิร์ฟเวอร์แอปหลัก (Node.js) แทนโหมดเว็บแบบ Static',
+    };
   }
+
   if (status >= 500) {
-    return `เซิร์ฟเวอร์อัปโหลดไฟล์ขัดข้องชั่วคราว (HTTP ${status})`;
+    return {
+      kind: 'server',
+      retryable: false,
+      message: `เซิร์ฟเวอร์อัปโหลดไฟล์ขัดข้องชั่วคราว (HTTP ${status})`,
+    };
   }
-  return status > 0
-    ? `ไม่สามารถอัปโหลดไฟล์แนบได้ (HTTP ${status})`
-    : 'ไม่สามารถอัปโหลดไฟล์แนบได้';
+
+  return {
+    kind: 'other',
+    retryable: false,
+    message:
+      status > 0
+        ? `ไม่สามารถอัปโหลดไฟล์แนบได้ (HTTP ${status})`
+        : 'ไม่สามารถอัปโหลดไฟล์แนบได้',
+  };
 }
 
 function normalizeUploadedAttachment(
@@ -162,9 +284,43 @@ function normalizeUploadedAttachment(
 
 class HttpStatusError extends Error {
   status: number;
-  constructor(status: number, message: string) {
-    super(message);
+  kind: AttachmentUploadErrorKind;
+  retryable: boolean;
+  constructor(status: number, classified: ClassifiedUploadError) {
+    super(classified.message);
     this.status = status;
+    this.kind = classified.kind;
+    this.retryable = classified.retryable;
+  }
+}
+
+type BackendHealthStatus = 'ready' | 'warmup' | 'session' | 'missing' | 'network';
+
+async function probeAttachmentBackendHealth(): Promise<BackendHealthStatus> {
+  try {
+    const resp = await fetch('/api/health', {
+      method: 'GET',
+      cache: 'no-store',
+      redirect: 'manual',
+    });
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      return 'session';
+    }
+    const ct = resp.headers.get('content-type');
+    const text = await resp.text();
+    if (resp.status === 502 || resp.status === 503 || resp.status === 504 || isWarmupHtmlResponse(text, ct)) {
+      return 'warmup';
+    }
+    if (isSessionRedirectResponse(text, resp.url) || resp.status === 401 || resp.status === 403) {
+      return 'session';
+    }
+    if (!resp.ok) {
+      return 'missing';
+    }
+    const parsed = JSON.parse(text || '{}') as { ok?: boolean };
+    return parsed.ok ? 'ready' : 'missing';
+  } catch {
+    return 'network';
   }
 }
 
@@ -193,6 +349,7 @@ function uploadSingleShot(
 
     xhr.onload = () => {
       const contentType = xhr.getResponseHeader('content-type');
+      const responseUrl = xhr.responseURL || '';
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const parsed = JSON.parse(xhr.responseText || '{}') as Partial<NoteAttachment> & {
@@ -205,33 +362,42 @@ function uploadSingleShot(
             );
             return;
           }
-          reject(
-            new HttpStatusError(
-              xhr.status,
-              parseErrorFromResponse(xhr.status, xhr.responseText, contentType)
-            )
+          const classified = classifyAttachmentUploadError(
+            xhr.status,
+            xhr.responseText,
+            contentType,
+            responseUrl
           );
+          reject(new HttpStatusError(xhr.status, classified));
           return;
         } catch {
-          reject(
-            new HttpStatusError(
-              xhr.status,
-              parseErrorFromResponse(xhr.status, xhr.responseText, contentType)
-            )
+          const classified = classifyAttachmentUploadError(
+            xhr.status,
+            xhr.responseText,
+            contentType,
+            responseUrl
           );
+          reject(new HttpStatusError(xhr.status, classified));
           return;
         }
       }
-      reject(
-        new HttpStatusError(
-          xhr.status,
-          parseErrorFromResponse(xhr.status, xhr.responseText, contentType)
-        )
+      const classified = classifyAttachmentUploadError(
+        xhr.status,
+        xhr.responseText,
+        contentType,
+        responseUrl
       );
+      reject(new HttpStatusError(xhr.status, classified));
     };
 
     xhr.onerror = () => {
-      reject(new Error('การเชื่อมต่ออัปโหลดไฟล์ขัดข้อง กรุณาลองใหม่อีกครั้ง'));
+      reject(
+        new HttpStatusError(0, {
+          kind: 'network',
+          retryable: true,
+          message: 'การเชื่อมต่ออัปโหลดไฟล์ขัดข้อง กรุณาลองใหม่อีกครั้ง',
+        })
+      );
     };
 
     xhr.send(file);
@@ -260,25 +426,37 @@ function sendChunkXhr(
     };
 
     xhr.onload = () => {
+      const contentType = xhr.getResponseHeader('content-type');
+      const responseUrl = xhr.responseURL || '';
       if (xhr.status >= 200 && xhr.status < 300) {
-        onChunkProgress(chunkBlob.size);
-        resolve();
-        return;
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}') as { ok?: boolean };
+          if (parsed && parsed.ok !== false) {
+            onChunkProgress(chunkBlob.size);
+            resolve();
+            return;
+          }
+        } catch {
+          // non-JSON 200 (e.g. warmup HTML / cookie check redirect)
+        }
       }
-      reject(
-        new HttpStatusError(
-          xhr.status,
-          parseErrorFromResponse(
-            xhr.status,
-            xhr.responseText,
-            xhr.getResponseHeader('content-type')
-          )
-        )
+      const classified = classifyAttachmentUploadError(
+        xhr.status,
+        xhr.responseText,
+        contentType,
+        responseUrl
       );
+      reject(new HttpStatusError(xhr.status, classified));
     };
 
     xhr.onerror = () => {
-      reject(new Error('การเชื่อมต่ออัปโหลดไฟล์ขัดข้องระหว่างส่งข้อมูล'));
+      reject(
+        new HttpStatusError(0, {
+          kind: 'network',
+          retryable: true,
+          message: 'การเชื่อมต่ออัปโหลดไฟล์ขัดข้องระหว่างส่งข้อมูล',
+        })
+      );
     };
 
     xhr.send(chunkBlob);
@@ -313,14 +491,19 @@ async function uploadChunked(
   });
 
   if (initResp.type === 'opaqueredirect' || (initResp.status >= 300 && initResp.status < 400)) {
-    throw new Error('เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง');
+    throw new HttpStatusError(initResp.status || 302, {
+      kind: 'session',
+      retryable: false,
+      message: 'เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บ (Refresh) แล้วลองอัปโหลดใหม่อีกครั้ง',
+    });
   }
 
+  const initContentType = initResp.headers.get('content-type');
   const initText = await initResp.text();
   if (!initResp.ok) {
     throw new HttpStatusError(
       initResp.status,
-      parseErrorFromResponse(initResp.status, initText, initResp.headers.get('content-type'))
+      classifyAttachmentUploadError(initResp.status, initText, initContentType, initResp.url)
     );
   }
 
@@ -328,8 +511,9 @@ async function uploadChunked(
   try {
     initData = JSON.parse(initText) as { uploadId?: string; chunkSize?: number };
   } catch {
-    throw new Error(
-      parseErrorFromResponse(initResp.status, initText, initResp.headers.get('content-type'))
+    throw new HttpStatusError(
+      initResp.status,
+      classifyAttachmentUploadError(initResp.status, initText, initContentType, initResp.url)
     );
   }
 
@@ -349,12 +533,27 @@ async function uploadChunked(
     const end = Math.min(file.size, start + effectiveChunkSize);
     const slice = file.slice(start, end);
 
-    await sendChunkXhr(initData.uploadId, idx, slice, idToken, (loadedInChunk) => {
-      if (onProgress) {
-        const totalLoaded = Math.min(file.size, uploadedBaseBytes + loadedInChunk);
-        onProgress(Math.min(98, Math.round((totalLoaded / file.size) * 100)));
+    let chunkErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await sendChunkXhr(initData.uploadId, idx, slice, idToken, (loadedInChunk) => {
+          if (onProgress) {
+            const totalLoaded = Math.min(file.size, uploadedBaseBytes + loadedInChunk);
+            onProgress(Math.min(98, Math.round((totalLoaded / file.size) * 100)));
+          }
+        });
+        chunkErr = undefined;
+        break;
+      } catch (err) {
+        chunkErr = err;
+        const canRetry = err instanceof HttpStatusError && err.retryable && attempt < 2;
+        if (!canRetry) break;
+        await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
       }
-    });
+    }
+    if (chunkErr) {
+      throw chunkErr;
+    }
     uploadedBaseBytes = end;
   }
 
@@ -372,17 +571,23 @@ async function uploadChunked(
     completeResp.type === 'opaqueredirect' ||
     (completeResp.status >= 300 && completeResp.status < 400)
   ) {
-    throw new Error('เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง');
+    throw new HttpStatusError(completeResp.status || 302, {
+      kind: 'session',
+      retryable: false,
+      message: 'เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บ (Refresh) แล้วลองอัปโหลดใหม่อีกครั้ง',
+    });
   }
 
+  const completeContentType = completeResp.headers.get('content-type');
   const completeText = await completeResp.text();
   if (!completeResp.ok) {
     throw new HttpStatusError(
       completeResp.status,
-      parseErrorFromResponse(
+      classifyAttachmentUploadError(
         completeResp.status,
         completeText,
-        completeResp.headers.get('content-type')
+        completeContentType,
+        completeResp.url
       )
     );
   }
@@ -391,11 +596,13 @@ async function uploadChunked(
   try {
     completeData = JSON.parse(completeText) as Partial<NoteAttachment>;
   } catch {
-    throw new Error(
-      parseErrorFromResponse(
+    throw new HttpStatusError(
+      completeResp.status,
+      classifyAttachmentUploadError(
         completeResp.status,
         completeText,
-        completeResp.headers.get('content-type')
+        completeContentType,
+        completeResp.url
       )
     );
   }
@@ -429,24 +636,8 @@ export async function uploadNoteAttachment(
   const idToken = await user.getIdToken();
   const { safeName, mimeType, kind } = inferClientMimeAndKind(file);
 
-  if (file.size > SINGLE_SHOT_LIMIT_BYTES) {
-    return uploadChunked(
-      caseId,
-      file,
-      idToken,
-      safeName,
-      mimeType,
-      kind,
-      DEFAULT_CHUNK_SIZE_BYTES,
-      onProgress
-    );
-  }
-
-  try {
-    return await uploadSingleShot(caseId, file, idToken, safeName, mimeType, kind, onProgress);
-  } catch (err) {
-    // Fallback to smaller 512 KB chunks if a strict proxy rejects single-shot payloads with 413
-    if (err instanceof HttpStatusError && err.status === 413) {
+  const attemptUploadOnce = async (): Promise<NoteAttachment> => {
+    if (file.size > SINGLE_SHOT_LIMIT_BYTES) {
       return uploadChunked(
         caseId,
         file,
@@ -454,12 +645,79 @@ export async function uploadNoteAttachment(
         safeName,
         mimeType,
         kind,
-        512 * 1024,
+        DEFAULT_CHUNK_SIZE_BYTES,
         onProgress
       );
     }
-    throw err;
+
+    try {
+      return await uploadSingleShot(caseId, file, idToken, safeName, mimeType, kind, onProgress);
+    } catch (err) {
+      // Fallback to smaller 512 KB chunks if a strict proxy rejects single-shot payloads with 413
+      if (err instanceof HttpStatusError && err.status === 413) {
+        return uploadChunked(
+          caseId,
+          file,
+          idToken,
+          safeName,
+          mimeType,
+          kind,
+          512 * 1024,
+          onProgress
+        );
+      }
+      throw err;
+    }
+  };
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await attemptUploadOnce();
+    } catch (err) {
+      lastErr = err;
+      if (err instanceof HttpStatusError) {
+        if (err.retryable && attempt < 2) {
+          onProgress?.(0);
+          await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
+          continue;
+        }
+        if (err.kind === 'missing_endpoint' || err.kind === 'method_not_allowed') {
+          const health = await probeAttachmentBackendHealth();
+          if (health === 'warmup' && attempt < 2) {
+            onProgress?.(0);
+            await new Promise((resolve) => setTimeout(resolve, 1400 * (attempt + 1)));
+            continue;
+          }
+          if (health === 'session') {
+            throw new Error(
+              'เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บ (Refresh) แล้วลองอัปโหลดใหม่อีกครั้ง'
+            );
+          }
+          if (health === 'ready' && file.size <= SINGLE_SHOT_LIMIT_BYTES && attempt === 0) {
+            // Backend is alive; try chunked route once in case single-shot route hit a proxy rule
+            try {
+              return await uploadChunked(
+                caseId,
+                file,
+                idToken,
+                safeName,
+                mimeType,
+                kind,
+                512 * 1024,
+                onProgress
+              );
+            } catch (chunkFallbackErr) {
+              lastErr = chunkFallbackErr;
+            }
+          }
+        }
+      }
+      break;
+    }
   }
+
+  throw lastErr;
 }
 
 export async function deleteServerAttachment(caseId: string, attachmentId: string): Promise<void> {

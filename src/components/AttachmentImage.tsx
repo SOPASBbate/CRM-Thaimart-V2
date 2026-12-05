@@ -85,18 +85,37 @@ export const AttachmentImage: React.FC<AttachmentImageProps> = ({
     void (async () => {
       try {
         let resp: Response | null = null;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
+        let warmupHtmlDetected = false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          warmupHtmlDetected = false;
           resp = await fetch(activeAttemptSrc, {
             credentials: 'include',
             cache: 'no-store',
           });
-          if (!TRANSIENT_RETRY_STATUSES.has(resp.status) || attempt === 1) {
+          const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
+          if (resp.ok && ct.includes('text/html')) {
+            const htmlPreview = await resp.text();
+            if (/Starting Server|\/warmup\.html/i.test(htmlPreview)) {
+              warmupHtmlDetected = true;
+              if (attempt < 2) {
+                await new Promise((resolve) => setTimeout(resolve, 900 * (attempt + 1)));
+                continue;
+              }
+            }
+          }
+          if (!TRANSIENT_RETRY_STATUSES.has(resp.status) || attempt === 2) {
             break;
           }
-          await new Promise((resolve) => setTimeout(resolve, 600));
+          await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
         }
 
         if (!resp) {
+          setStatus('error');
+          setErrorReason('network');
+          return;
+        }
+
+        if (warmupHtmlDetected) {
           setStatus('error');
           setErrorReason('network');
           return;

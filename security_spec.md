@@ -12,6 +12,7 @@
 9. **Admin-Only Deletion on Cases, Notes & Logs**: Agents and TLs can create and edit Internal Notes (with edit logs) but cannot delete cases, Internal Notes, or edit logs. Only Admins can delete them.
 10. **Escalation Atomicity & Recipient Gate**: Only an authorized case viewer can initiate an escalation (`status: 'pending'`), only the designated `to_user_id` can Accept (transferring ownership) or Reject (returning to sender and clearing `pending_escalation_id`), and only the original `from_user_id` can acknowledge a rejection across both `case_escalations` and `escalation_logs`.
 11. **TL+ Exclusive FAQ & Category Management**: Only active Team Leaders (`tl`) and Admins (`admin`) may create, update, or delete `/faqs/{faqId}` and `/faq_categories/{categoryId}`; active Agents may only read/list categories and non-archived FAQs.
+12. **Append-Only Case Activity Audit Trail**: Every case lifecycle event (`/cases/{caseId}/activity_logs/{logId}`) is strictly append-only (`allow update: if false;`). Subsequent edits may never overwrite or delete prior log records. Only Admins may delete individual log documents (`allow delete: if isAdmin() && isValidId(caseId) && isValidId(logId);`).
 
 ## 2. The "Dirty Dozen+" Adversarial Payloads
 1. **Unverified Email Admin Spoof**: Sign in with `email: "tanawin.wat@gmail.com"`, `email_verified: false` -> attempt to write `/teams/hack` -> MUST return `PERMISSION_DENIED`.
@@ -36,5 +37,8 @@
 20. **Archived FAQ Read / Shadow Field Injection**: Agent attempts `get`/`list` on archived FAQ (`is_archived == true`) or TL injects an unknown key / over-limit tag array into `/faqs/{faqId}` -> MUST return `PERMISSION_DENIED`.
 21. **Unauthorized FAQ Category Mutation (Agent)**: Active Agent attempts `create`, `update`, or `delete` on `/faq_categories/{categoryId}` -> MUST return `PERMISSION_DENIED` (Admin & TL only).
 22. **FAQ Category Schema / Shadow Field Injection**: TL attempts to create `/faq_categories/{categoryId}` with empty `name`, `name` > 80 chars, forged `created_by`, backdated timestamp, or unknown extra field -> MUST return `PERMISSION_DENIED`.
+23. **Activity Log Tampering / Overwrite**: Any user (including Admin) attempts `update` on `/cases/case_1/activity_logs/log_1` -> MUST return `PERMISSION_DENIED`.
+24. **Unauthorized Activity Log Deletion (Agent/TL)**: Agent or TL attempts `delete` on `/cases/case_1/activity_logs/log_1` -> MUST return `PERMISSION_DENIED` (Admin only).
+25. **Activity Log Actor Spoof / Unbounded Diff Injection**: User attempts `create` on `/cases/case_1/activity_logs/log_1` with `actor_id != request.auth.uid`, forged `actor_role`, backdated `created_at`, or `changes.size() > 8` -> MUST return `PERMISSION_DENIED`.
 
 

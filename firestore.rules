@@ -321,7 +321,7 @@ service cloud.firestore {
           'team_id', 'team_name', 'assignee_id', 'assignee_name', 'created_by',
           'sla_due_at', 'last_ack_at', 'last_ack_by', 'last_ack_by_name',
           'last_ack_level', 'resolved_at', 'pending_escalation_id',
-          'mentioned_user_ids', 'mentioned_team_ids',
+          'mentioned_user_ids', 'mentioned_team_ids', 'activity_logs_initialized',
           'created_at', 'updated_at'
         ]) &&
         isValidId(data.id) &&
@@ -347,6 +347,7 @@ service cloud.firestore {
         (!('pending_escalation_id' in data) || data.pending_escalation_id == null || (data.pending_escalation_id is string && data.pending_escalation_id.size() <= 128)) &&
         (!('mentioned_user_ids' in data) || data.mentioned_user_ids == null || isValidMentionedCaseIds(data.mentioned_user_ids)) &&
         (!('mentioned_team_ids' in data) || data.mentioned_team_ids == null || isValidMentionedCaseIds(data.mentioned_team_ids)) &&
+        (!('activity_logs_initialized' in data) || data.activity_logs_initialized == null || data.activity_logs_initialized is bool) &&
         data.created_at is timestamp &&
         data.updated_at is timestamp;
     }
@@ -557,6 +558,108 @@ service cloud.firestore {
         (!('sender_ack_at' in data) || data.sender_ack_at is timestamp) &&
         data.created_at is timestamp &&
         data.updated_at is timestamp;
+    }
+
+    function isValidCaseActivityActionType(actionType) {
+      return actionType in [
+        'case_created',
+        'status_changed',
+        'sla_changed',
+        'assignee_changed',
+        'case_edited',
+        'note_created',
+        'note_edited',
+        'note_deleted',
+        'escalation_sent',
+        'escalation_accepted',
+        'escalation_rejected',
+        'escalation_reject_acked',
+        'sla_acknowledged'
+      ];
+    }
+
+    function isValidActivityChangeItem(item) {
+      return item is map &&
+        item.keys().hasAll(['field', 'label', 'old_value', 'new_value']) &&
+        item.keys().hasOnly(['field', 'label', 'old_value', 'new_value']) &&
+        item.field is string && item.field.size() >= 1 && item.field.size() <= 64 &&
+        item.label is string && item.label.size() >= 1 && item.label.size() <= 80 &&
+        item.old_value is string && item.old_value.size() <= 4000 &&
+        item.new_value is string && item.new_value.size() <= 4000;
+    }
+
+    function isValidActivityChangesList(list) {
+      return list is list &&
+        list.size() <= 8 &&
+        (list.size() < 1 || isValidActivityChangeItem(list[0])) &&
+        (list.size() < 2 || isValidActivityChangeItem(list[1])) &&
+        (list.size() < 3 || isValidActivityChangeItem(list[2])) &&
+        (list.size() < 4 || isValidActivityChangeItem(list[3])) &&
+        (list.size() < 5 || isValidActivityChangeItem(list[4])) &&
+        (list.size() < 6 || isValidActivityChangeItem(list[5])) &&
+        (list.size() < 7 || isValidActivityChangeItem(list[6])) &&
+        (list.size() < 8 || isValidActivityChangeItem(list[7]));
+    }
+
+    function isValidCaseActivityLog(data, docId, caseId) {
+      return data.keys().hasAll([
+          'id', 'case_id', 'action_type', 'actor_id', 'actor_name', 'actor_role',
+          'title', 'summary', 'changes', 'created_at'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'case_id', 'action_type', 'actor_id', 'actor_name', 'actor_role',
+          'title', 'summary', 'changes', 'source_ref_id', 'created_at'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == docId &&
+        isValidId(data.case_id) &&
+        data.case_id == caseId &&
+        isValidCaseActivityActionType(data.action_type) &&
+        isValidId(data.actor_id) &&
+        data.actor_name is string && data.actor_name.size() >= 1 && data.actor_name.size() <= 120 &&
+        isValidRole(data.actor_role) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.summary is string && data.summary.size() <= 4000 &&
+        isValidActivityChangesList(data.changes) &&
+        (!('source_ref_id' in data) || (data.source_ref_id is string && data.source_ref_id.size() <= 128)) &&
+        data.created_at is timestamp;
+    }
+
+    function canCreateCaseActivityLog(caseId, data) {
+      return (
+          (!(data.action_type in ['case_edited', 'note_deleted']) || isAdmin()) &&
+          (data.action_type != 'assignee_changed' || isAdmin() || isTL())
+        ) &&
+        (
+          (
+            data.action_type == 'case_created' &&
+            !exists(/databases/$(database)/documents/cases/$(caseId)) &&
+            existsAfter(/databases/$(database)/documents/cases/$(caseId)) &&
+            canReadOrParticipateInCase(getAfter(/databases/$(database)/documents/cases/$(caseId)).data)
+          ) ||
+          (
+            exists(/databases/$(database)/documents/cases/$(caseId)) &&
+            (
+              canReadOrParticipateInCase(get(/databases/$(database)/documents/cases/$(caseId)).data) ||
+              (
+                data.action_type in ['escalation_accepted', 'escalation_rejected'] &&
+                'source_ref_id' in data &&
+                isValidId(data.source_ref_id) &&
+                exists(/databases/$(database)/documents/case_escalations/$(data.source_ref_id)) &&
+                get(/databases/$(database)/documents/case_escalations/$(data.source_ref_id)).data.case_id == caseId &&
+                get(/databases/$(database)/documents/case_escalations/$(data.source_ref_id)).data.to_user_id == request.auth.uid
+              ) ||
+              (
+                data.action_type == 'escalation_reject_acked' &&
+                'source_ref_id' in data &&
+                isValidId(data.source_ref_id) &&
+                exists(/databases/$(database)/documents/case_escalations/$(data.source_ref_id)) &&
+                get(/databases/$(database)/documents/case_escalations/$(data.source_ref_id)).data.case_id == caseId &&
+                get(/databases/$(database)/documents/case_escalations/$(data.source_ref_id)).data.from_user_id == request.auth.uid
+              )
+            )
+          )
+        );
     }
 
     function isValidAcceptEsc(esc, caseId) {
@@ -1045,6 +1148,22 @@ service cloud.firestore {
           )
         );
       allow delete: if isAdmin() && isValidId(caseId);
+
+      // Append-only immutable Case Activity Audit Logs (all status/SLA/detail/note/escalation/ack changes; delete strictly Admin-only)
+      match /activity_logs/{logId} {
+        allow get: if isActiveUser() && isValidId(caseId) && isValidId(logId) &&
+          canReadOrParticipateInCase(get(/databases/$(database)/documents/cases/$(caseId)).data);
+        allow list: if isActiveUser() && existing().case_id == caseId &&
+          canReadOrParticipateInCase(get(/databases/$(database)/documents/cases/$(caseId)).data);
+        allow create: if isActiveUser() && isValidId(caseId) && isValidId(logId) &&
+          isValidCaseActivityLog(incoming(), logId, caseId) &&
+          incoming().actor_id == request.auth.uid &&
+          incoming().actor_role == userDoc().role &&
+          incoming().created_at == request.time &&
+          canCreateCaseActivityLog(caseId, incoming());
+        allow update: if false;
+        allow delete: if isAdmin() && isValidId(caseId) && isValidId(logId);
+      }
 
       // Case acknowledgment audit trail
       match /acknowledgments/{ackId} {

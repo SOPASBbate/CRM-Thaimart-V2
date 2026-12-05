@@ -2223,7 +2223,10 @@ export async function createAppServer(
     });
     app.use(vite.middlewares);
   } else if (isProd) {
-    const distDir = path.resolve(process.cwd(), 'dist');
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    const cwdDist = path.resolve(process.cwd(), 'dist');
+    const modDist = path.resolve(moduleDir, 'dist');
+    const distDir = fs.existsSync(cwdDist) ? cwdDist : modDist;
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');

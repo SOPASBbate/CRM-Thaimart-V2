@@ -100,9 +100,46 @@ export interface CaseItem {
   pending_escalation_id?: string;
   mentioned_user_ids?: string[];
   mentioned_team_ids?: string[];
+  activity_logs_initialized?: boolean;
   created_at: string;
   updated_at: string;
   resolved_at: string | null;
+}
+
+export type CaseActivityActionType =
+  | 'case_created'
+  | 'status_changed'
+  | 'sla_changed'
+  | 'assignee_changed'
+  | 'case_edited'
+  | 'note_created'
+  | 'note_edited'
+  | 'note_deleted'
+  | 'escalation_sent'
+  | 'escalation_accepted'
+  | 'escalation_rejected'
+  | 'escalation_reject_acked'
+  | 'sla_acknowledged';
+
+export interface CaseActivityChangeItem {
+  field: string;
+  label: string;
+  old_value: string;
+  new_value: string;
+}
+
+export interface CaseActivityLog {
+  id: string;
+  case_id: string;
+  action_type: CaseActivityActionType;
+  actor_id: string;
+  actor_name: string;
+  actor_role: RoleLevel;
+  title: string;
+  summary: string;
+  changes: CaseActivityChangeItem[];
+  source_ref_id?: string;
+  created_at: string;
 }
 
 export interface AckHistoryEntry {

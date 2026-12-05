@@ -14,6 +14,7 @@ import {
   where,
   writeBatch,
   type Unsubscribe,
+  type WriteBatch,
 } from 'firebase/firestore';
 import { getApps, initializeApp } from 'firebase/app';
 import {
@@ -43,6 +44,9 @@ import type {
   AlertStage,
   AssigneeStat,
   AttachmentKind,
+  CaseActivityActionType,
+  CaseActivityChangeItem,
+  CaseActivityLog,
   CaseEscalation,
   CaseEscalationLog,
   CaseItem,
@@ -757,6 +761,7 @@ export interface RawCaseDoc {
   pending_escalation_id?: string;
   mentioned_user_ids?: string[];
   mentioned_team_ids?: string[];
+  activity_logs_initialized?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -839,6 +844,7 @@ function mapRawCaseSnapshotDoc(id: string, data: Record<string, unknown>): RawCa
     pending_escalation_id: data.pending_escalation_id ? String(data.pending_escalation_id) : '',
     mentioned_user_ids: sanitizeIdArray(data.mentioned_user_ids),
     mentioned_team_ids: sanitizeIdArray(data.mentioned_team_ids),
+    activity_logs_initialized: data.activity_logs_initialized === true,
     created_at: timestampToIso(data.created_at),
     updated_at: timestampToIso(data.updated_at),
   };
@@ -1138,7 +1144,189 @@ export function buildDashboardSummary(
   };
 }
 
-// ==================== CASE MUTATIONS ====================
+// ==================== CASE MUTATIONS & AUDIT LOGS ====================
+
+export function formatCaseStatusThai(status: CaseStatus | string): string {
+  switch (status) {
+    case 'todo':
+      return 'รอดำเนินการ';
+    case 'in_progress':
+      return 'กำลังดำเนินการ';
+    case 'done':
+      return 'ปิดเคสแล้ว';
+    default:
+      return String(status || '');
+  }
+}
+
+function formatAckLevelThai(level: string): string {
+  switch (level) {
+    case 'overdue':
+      return 'เกินวันครบกำหนด SLA';
+    case 'due_today':
+      return 'ถึงวันครบกำหนด SLA';
+    case 'due_reached':
+      return 'ถึง/เกินกำหนด SLA';
+    case 'pre_30m':
+      return 'ก่อนครบกำหนด SLA 30 นาที';
+    default:
+      return level || 'แจ้งเตือน SLA';
+  }
+}
+
+function formatActorDisplayName(user: UserPublic): string {
+  return (
+    user.display_name.trim().slice(0, 120) ||
+    user.username?.trim().slice(0, 120) ||
+    'ผู้ใช้งาน'
+  );
+}
+
+function sanitizeActivityChanges(changes: CaseActivityChangeItem[]): CaseActivityChangeItem[] {
+  return changes.slice(0, 8).map((c) => ({
+    field: c.field.trim().slice(0, 64) || 'field',
+    label: c.label.trim().slice(0, 80) || 'ข้อมูล',
+    old_value: String(c.old_value ?? '').slice(0, 4000),
+    new_value: String(c.new_value ?? '').slice(0, 4000),
+  }));
+}
+
+function queueCaseActivityLog(
+  batch: WriteBatch,
+  caseId: string,
+  params: {
+    actionType: CaseActivityActionType;
+    actor: UserPublic;
+    title: string;
+    summary?: string;
+    changes?: CaseActivityChangeItem[];
+    sourceRefId?: string;
+  }
+): string {
+  const logRef = doc(collection(db, 'cases', caseId, 'activity_logs'));
+  const sourceRefId = (params.sourceRefId ?? '').trim().slice(0, 128);
+  batch.set(logRef, {
+    id: logRef.id,
+    case_id: caseId,
+    action_type: params.actionType,
+    actor_id: params.actor.uid,
+    actor_name: formatActorDisplayName(params.actor),
+    actor_role: params.actor.role,
+    title: params.title.trim().slice(0, 200) || 'อัปเดตข้อมูลเคส',
+    summary: (params.summary ?? '').trim().slice(0, 4000),
+    changes: sanitizeActivityChanges(params.changes ?? []),
+    ...(sourceRefId ? { source_ref_id: sourceRefId } : {}),
+    created_at: serverTimestamp(),
+  });
+  return logRef.id;
+}
+
+export function subscribeCaseActivityLogs(
+  caseId: string,
+  onData: (logs: CaseActivityLog[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = `cases/${caseId}/activity_logs`;
+  const q = query(collection(db, 'cases', caseId, 'activity_logs'), where('case_id', '==', caseId));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const logs: CaseActivityLog[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const rawChanges = Array.isArray(data.changes) ? data.changes : [];
+        const changes: CaseActivityChangeItem[] = rawChanges
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .slice(0, 8)
+          .map((item) => ({
+            field: String(item.field ?? ''),
+            label: String(item.label ?? ''),
+            old_value: String(item.old_value ?? ''),
+            new_value: String(item.new_value ?? ''),
+          }));
+        return {
+          id: d.id,
+          case_id: String(data.case_id ?? caseId),
+          action_type: (data.action_type as CaseActivityActionType) ?? 'case_edited',
+          actor_id: String(data.actor_id ?? ''),
+          actor_name: String(data.actor_name ?? ''),
+          actor_role: (data.actor_role as RoleLevel) ?? 'agent',
+          title: String(data.title ?? ''),
+          summary: String(data.summary ?? ''),
+          changes,
+          source_ref_id: data.source_ref_id ? String(data.source_ref_id) : undefined,
+          created_at: timestampToIso(data.created_at),
+        };
+      });
+      logs.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+      onData(logs);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped as Error);
+      }
+    }
+  );
+}
+
+export async function deleteCaseHistoryEntryDoc(
+  currentUser: UserPublic,
+  caseId: string,
+  target: {
+    activityLogId?: string;
+    legacyAckId?: string;
+    legacyEditLogRef?: { noteId: string; logId: string };
+    legacyEscalationLogId?: string;
+  }
+): Promise<void> {
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
+    throw new Error('สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
+  }
+  const authUser = await fetchAuthoritativeUserProfile(activeUid, currentUser);
+  if (authUser.role !== 'admin') {
+    throw new Error('อนุญาตเฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่สามารถลบ Log ใน History ได้');
+  }
+
+  const batch = writeBatch(db);
+  let hasDeletes = false;
+
+  if (target.activityLogId) {
+    batch.delete(doc(db, 'cases', caseId, 'activity_logs', target.activityLogId));
+    hasDeletes = true;
+  }
+  if (target.legacyAckId) {
+    batch.delete(doc(db, 'cases', caseId, 'acknowledgments', target.legacyAckId));
+    hasDeletes = true;
+  }
+  if (target.legacyEditLogRef) {
+    batch.delete(
+      doc(
+        db,
+        'cases',
+        caseId,
+        'internal_notes',
+        target.legacyEditLogRef.noteId,
+        'edit_logs',
+        target.legacyEditLogRef.logId
+      )
+    );
+    hasDeletes = true;
+  }
+  if (target.legacyEscalationLogId) {
+    batch.delete(doc(db, 'cases', caseId, 'escalation_logs', target.legacyEscalationLogId));
+    hasDeletes = true;
+  }
+
+  if (!hasDeletes) return;
+
+  await batch
+    .commit()
+    .catch((err) =>
+      handleFirestoreError(err, OperationType.DELETE, `cases/${caseId}/activity_logs`)
+    );
+}
 
 export function generateCaseId(): string {
   return doc(collection(db, 'cases')).id;
@@ -1243,6 +1431,7 @@ export async function createCaseDoc(
     pending_escalation_id: '',
     mentioned_user_ids: [] as string[],
     mentioned_team_ids: [] as string[],
+    activity_logs_initialized: true,
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
   };
@@ -1251,9 +1440,42 @@ export async function createCaseDoc(
     throw new Error('ข้อมูลผู้ใช้งานไม่ตรงกับสิทธิ์การเข้าสู่ระบบปัจจุบัน กรุณารีเฟรชหน้าเว็บ');
   }
 
-  await setDoc(newRef, payload).catch((err) =>
-    handleFirestoreError(err, OperationType.CREATE, `cases/${newRef.id}`)
-  );
+  const batch = writeBatch(db);
+  batch.set(newRef, payload);
+  const createChanges: CaseActivityChangeItem[] = [
+    {
+      field: 'status',
+      label: 'สถานะเริ่มต้น',
+      old_value: '',
+      new_value: formatCaseStatusThai(input.status),
+    },
+    {
+      field: 'sla_due_at',
+      label: 'กำหนด SLA',
+      old_value: '',
+      new_value: safeSlaDueAt,
+    },
+  ];
+  if (attachments.length > 0) {
+    createChanges.push({
+      field: 'attachments',
+      label: 'ไฟล์แนบเริ่มต้น',
+      old_value: '',
+      new_value: summarizeAttachments(attachments),
+    });
+  }
+
+  queueCaseActivityLog(batch, newRef.id, {
+    actionType: 'case_created',
+    actor: { ...authUser, team_name: safeTeamName, display_name: safeAssigneeName },
+    title: 'เปิดเคสใหม่ในระบบ',
+    summary: `หัวข้อปัญหา: ${issueSummary} · ทีม ${safeTeamName}`,
+    changes: createChanges,
+  });
+
+  await batch
+    .commit()
+    .catch((err) => handleFirestoreError(err, OperationType.CREATE, `cases/${newRef.id}`));
 }
 
 export async function updateCaseDoc(
@@ -1302,6 +1524,7 @@ export async function updateCaseDoc(
     updated_at: serverTimestamp(),
   };
 
+  const adminDetailChanges: CaseActivityChangeItem[] = [];
   if (isAdmin) {
     const caseNo = (input.case_no ?? editingCase.case_no).trim().slice(0, MAX_CASE_LINK_LENGTH);
     if (!caseNo) {
@@ -1314,46 +1537,205 @@ export async function updateCaseDoc(
       throw new Error(`เลขเคส "${caseNo}" มีอยู่ในระบบแล้ว`);
     }
     payload.case_no = caseNo;
+    if (caseNo !== editingCase.case_no.trim()) {
+      adminDetailChanges.push({
+        field: 'case_no',
+        label: 'เลขเคส',
+        old_value: editingCase.case_no,
+        new_value: caseNo,
+      });
+    }
 
     const rawCaseUrl = (input.case_url ?? editingCase.case_url ?? '')
       .trim()
       .slice(0, MAX_CASE_LINK_LENGTH);
+    const prevCaseUrl = (editingCase.case_url ?? '').trim();
     if (rawCaseUrl) {
       const normalizedUrl = normalizeCaseUrl(rawCaseUrl);
       if (!normalizedUrl) {
         throw new Error('กรุณาระบุลิงก์เคส (URL) ที่ถูกต้อง โดยขึ้นต้นด้วย https:// หรือ http:// (ไม่เกิน 1,000 ตัวอักษร)');
       }
       payload.case_url = normalizedUrl;
-    } else if (editingCase.case_url !== undefined) {
-      payload.case_url = '';
+      if (normalizedUrl !== prevCaseUrl) {
+        adminDetailChanges.push({
+          field: 'case_url',
+          label: 'ลิงก์เคส (URL)',
+          old_value: prevCaseUrl || '(ไม่มี)',
+          new_value: normalizedUrl,
+        });
+      }
+    } else {
+      if (editingCase.case_url !== undefined) {
+        payload.case_url = '';
+      }
+      if (prevCaseUrl) {
+        adminDetailChanges.push({
+          field: 'case_url',
+          label: 'ลิงก์เคส (URL)',
+          old_value: prevCaseUrl,
+          new_value: '(นำออก)',
+        });
+      }
     }
 
     const issueSummary = (input.issue_summary ?? editingCase.issue_summary).trim().slice(0, 300);
     if (!issueSummary) {
       throw new Error('กรุณาระบุรายละเอียดปัญหา (หัวข้อเคส)');
     }
-    payload.shop_id = (input.shop_id ?? editingCase.shop_id).trim().slice(0, 64);
+    const nextShopId = (input.shop_id ?? editingCase.shop_id).trim().slice(0, 64);
+    const nextDetails = (input.details ?? editingCase.details).trim().slice(0, 4000);
+    payload.shop_id = nextShopId;
     payload.issue_summary = issueSummary;
-    payload.details = (input.details ?? editingCase.details).trim().slice(0, 4000);
+    payload.details = nextDetails;
+
+    if (nextShopId !== editingCase.shop_id.trim()) {
+      adminDetailChanges.push({
+        field: 'shop_id',
+        label: 'รหัสร้านค้า',
+        old_value: editingCase.shop_id || '(ไม่มี)',
+        new_value: nextShopId || '(ไม่มี)',
+      });
+    }
+    if (issueSummary !== editingCase.issue_summary.trim()) {
+      adminDetailChanges.push({
+        field: 'issue_summary',
+        label: 'หัวข้อปัญหา',
+        old_value: editingCase.issue_summary,
+        new_value: issueSummary,
+      });
+    }
+    if (nextDetails !== editingCase.details.trim()) {
+      adminDetailChanges.push({
+        field: 'details',
+        label: 'รายละเอียดเพิ่มเติม',
+        old_value: editingCase.details || '(ไม่มีรายละเอียด)',
+        new_value: nextDetails || '(ไม่มีรายละเอียด)',
+      });
+    }
+
     if (input.attachments !== undefined) {
-      payload.attachments = sanitizeAttachments(input.attachments);
+      const nextAtts = sanitizeAttachments(input.attachments);
+      const prevAtts = sanitizeAttachments(editingCase.attachments ?? []);
+      payload.attachments = nextAtts;
+      const prevSig = prevAtts.map((a) => a.id).join(',');
+      const nextSig = nextAtts.map((a) => a.id).join(',');
+      if (prevSig !== nextSig) {
+        adminDetailChanges.push({
+          field: 'attachments',
+          label: 'ไฟล์แนบเคส',
+          old_value: summarizeAttachments(prevAtts),
+          new_value: summarizeAttachments(nextAtts),
+        });
+      }
     }
   }
 
+  const reassignmentChanges: CaseActivityChangeItem[] = [];
   if (isAdmin || authUser.role === 'tl') {
     if (input.team_id && input.team_name) {
+      const nextTeamName = input.team_name.slice(0, 80);
       payload.team_id = input.team_id;
-      payload.team_name = input.team_name.slice(0, 80);
+      payload.team_name = nextTeamName;
+      if (input.team_id !== editingCase.team_id) {
+        reassignmentChanges.push({
+          field: 'team_name',
+          label: 'ทีมผู้รับผิดชอบ',
+          old_value: editingCase.team_name,
+          new_value: nextTeamName,
+        });
+      }
     }
     if (input.assignee_id && input.assignee_name) {
+      const nextAssigneeName = input.assignee_name.slice(0, 120);
       payload.assignee_id = input.assignee_id;
-      payload.assignee_name = input.assignee_name.slice(0, 120);
+      payload.assignee_name = nextAssigneeName;
+      if (input.assignee_id !== editingCase.assignee_id) {
+        reassignmentChanges.push({
+          field: 'assignee_name',
+          label: 'ผู้รับเรื่อง',
+          old_value: editingCase.assignee_name,
+          new_value: nextAssigneeName,
+        });
+      }
     }
   }
 
-  await updateDoc(doc(db, 'cases', editingCase.id), payload).catch((err) =>
-    handleFirestoreError(err, OperationType.UPDATE, `cases/${editingCase.id}`)
-  );
+  const statusChanged = editingCase.status !== nextStatus;
+  const prevSlaNorm = toLocalDateInput(editingCase.sla_due_at) || editingCase.sla_due_at.trim();
+  const nextSlaNorm = toLocalDateInput(safeSlaDueAt) || safeSlaDueAt;
+  const slaChanged = prevSlaNorm !== nextSlaNorm;
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'cases', editingCase.id), payload);
+
+  if (statusChanged) {
+    const oldStatusLabel = formatCaseStatusThai(editingCase.status);
+    const newStatusLabel = formatCaseStatusThai(nextStatus);
+    queueCaseActivityLog(batch, editingCase.id, {
+      actionType: 'status_changed',
+      actor: authUser,
+      title:
+        nextStatus === 'done'
+          ? 'ปิดเคสสำเร็จแล้ว'
+          : editingCase.status === 'done'
+            ? 'เปิดเคสกลับมาดำเนินการ'
+            : 'ปรับสถานะเคส',
+      summary:
+        nextStatus === 'done'
+          ? `เปลี่ยนสถานะจาก "${oldStatusLabel}" เป็น "${newStatusLabel}" (เริ่มนับเวลาเก็บข้อมูล 15 วัน)`
+          : `เปลี่ยนสถานะจาก "${oldStatusLabel}" เป็น "${newStatusLabel}"`,
+      changes: [
+        {
+          field: 'status',
+          label: 'สถานะเคส',
+          old_value: oldStatusLabel,
+          new_value: newStatusLabel,
+        },
+      ],
+    });
+  }
+
+  if (slaChanged) {
+    queueCaseActivityLog(batch, editingCase.id, {
+      actionType: 'sla_changed',
+      actor: authUser,
+      title: 'ปรับวันครบกำหนด SLA',
+      summary: `เปลี่ยนวันครบกำหนด SLA โดยตรงจากหน้าแก้ไขเคส`,
+      changes: [
+        {
+          field: 'sla_due_at',
+          label: 'วันครบกำหนด SLA',
+          old_value: prevSlaNorm,
+          new_value: nextSlaNorm,
+        },
+      ],
+    });
+  }
+
+  if (reassignmentChanges.length > 0) {
+    const teamMoved = reassignmentChanges.some((c) => c.field === 'team_name');
+    queueCaseActivityLog(batch, editingCase.id, {
+      actionType: 'assignee_changed',
+      actor: authUser,
+      title: teamMoved ? 'โอนย้ายทีม / เปลี่ยนผู้รับเรื่อง' : 'เปลี่ยนผู้รับผิดชอบเคส',
+      summary: reassignmentChanges.map((c) => `${c.label}: ${c.old_value} → ${c.new_value}`).join(' · '),
+      changes: reassignmentChanges,
+    });
+  }
+
+  if (adminDetailChanges.length > 0) {
+    queueCaseActivityLog(batch, editingCase.id, {
+      actionType: 'case_edited',
+      actor: authUser,
+      title: 'แก้ไขข้อมูลเคส',
+      summary: `แก้ไข ${adminDetailChanges.map((c) => c.label).join(', ')}`,
+      changes: adminDetailChanges,
+    });
+  }
+
+  await batch
+    .commit()
+    .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `cases/${editingCase.id}`));
 }
 
 export async function deleteCaseDoc(caseId: string): Promise<void> {
@@ -1398,6 +1780,13 @@ export async function deleteCaseDoc(caseId: string): Promise<void> {
       refsToDelete.push(logDoc.ref);
     }
     refsToDelete.push(noteDoc.ref);
+  }
+
+  const activityLogsSnap = await getDocs(
+    query(collection(db, 'cases', caseId, 'activity_logs'), where('case_id', '==', caseId))
+  ).catch((err) => handleFirestoreError(err, OperationType.LIST, `cases/${caseId}/activity_logs`));
+  for (const actDoc of activityLogsSnap.docs) {
+    refsToDelete.push(actDoc.ref);
   }
 
   const acksSnap = await getDocs(
@@ -1492,6 +1881,29 @@ export async function acknowledgeCaseForUser(
     updated_at: serverTimestamp(),
   });
 
+  const ackChanges: CaseActivityChangeItem[] = [
+    {
+      field: 'ack_stage',
+      label: 'ระดับการแจ้งเตือน',
+      old_value: '',
+      new_value: formatAckLevelThai(ackStage),
+    },
+    {
+      field: 'sla_due_at',
+      label: 'SLA ที่รับทราบ',
+      old_value: '',
+      new_value: safeSlaDueAt,
+    },
+  ];
+  queueCaseActivityLog(batch, caseItem.id, {
+    actionType: 'sla_acknowledged',
+    actor: authUser,
+    title: `รับทราบแจ้งเตือน SLA (${formatAckLevelThai(ackStage)})`,
+    summary: note.trim() ? `หมายเหตุ: ${note.trim().slice(0, 500)}` : '',
+    changes: ackChanges,
+    sourceRefId: ackHistoryRef.id,
+  });
+
   await batch
     .commit()
     .catch((err) => handleFirestoreError(err, OperationType.WRITE, `cases/${caseItem.id}/acknowledge`));
@@ -1518,9 +1930,9 @@ export async function acknowledgeCasesBulkForUser(
     authUser.username?.trim().slice(0, 120) ||
     'ผู้ใช้งาน';
 
-  // Chunk into batches of 5 cases (<= 15 writes, <= 7 unique rule doc reads) to stay safely under Firestore's 20-read batch limit
-  for (let i = 0; i < actionable.length; i += 5) {
-    const chunk = actionable.slice(i, i + 5);
+  // Chunk into batches of 4 cases (<= 16 writes, <= 6 unique rule doc reads) to stay safely under Firestore's 20-read batch limit
+  for (let i = 0; i < actionable.length; i += 4) {
+    const chunk = actionable.slice(i, i + 4);
     const batch = writeBatch(db);
     let hasWrites = false;
 
@@ -1559,6 +1971,29 @@ export async function acknowledgeCasesBulkForUser(
         last_ack_level: ackStage,
         updated_at: serverTimestamp(),
       });
+
+      queueCaseActivityLog(batch, item.id, {
+        actionType: 'sla_acknowledged',
+        actor: authUser,
+        title: `รับทราบแจ้งเตือน SLA (${formatAckLevelThai(ackStage)})`,
+        summary: 'รับทราบแจ้งเตือนแบบหลายเคสพร้อมกัน',
+        changes: [
+          {
+            field: 'ack_stage',
+            label: 'ระดับการแจ้งเตือน',
+            old_value: '',
+            new_value: formatAckLevelThai(ackStage),
+          },
+          {
+            field: 'sla_due_at',
+            label: 'SLA ที่รับทราบ',
+            old_value: '',
+            new_value: safeSlaDueAt,
+          },
+        ],
+        sourceRefId: ackHistoryRef.id,
+      });
+
       hasWrites = true;
     }
 
@@ -2036,6 +2471,45 @@ async function commitNoteNotificationsInChunks(
   }
 }
 
+async function resolveUserNameMap(uids: string[]): Promise<Map<string, string>> {
+  const unique = Array.from(new Set(uids.filter((id) => VALID_ID_RE.test(id))));
+  const map = new Map<string, string>();
+  if (unique.length === 0) return map;
+  const snaps = await Promise.all(
+    unique.map((uid) => getDoc(doc(db, 'users', uid)).catch(() => null))
+  );
+  for (const snap of snaps) {
+    if (snap?.exists()) {
+      const d = snap.data();
+      const name = String(d?.display_name ?? d?.username ?? snap.id).trim().slice(0, 120);
+      if (name) map.set(snap.id, name);
+    }
+  }
+  return map;
+}
+
+async function resolveTeamNameMap(teamIds: string[]): Promise<Map<string, string>> {
+  const unique = Array.from(new Set(teamIds.filter((id) => VALID_ID_RE.test(id))));
+  const map = new Map<string, string>();
+  if (unique.length === 0) return map;
+  const snaps = await Promise.all(
+    unique.map((tid) => getDoc(doc(db, 'teams', tid)).catch(() => null))
+  );
+  for (const snap of snaps) {
+    if (snap?.exists()) {
+      const d = snap.data();
+      const name = String(d?.name ?? snap.id).trim().slice(0, 80);
+      if (name) map.set(snap.id, name);
+    }
+  }
+  return map;
+}
+
+function formatMentionListText(ids: string[], nameMap: Map<string, string>): string {
+  if (ids.length === 0) return '(ไม่มี)';
+  return ids.map((id) => `@${nameMap.get(id) ?? id}`).join(', ');
+}
+
 export async function createInternalNoteDoc(
   currentUser: UserPublic,
   caseItem: CaseItem,
@@ -2090,13 +2564,16 @@ export async function createInternalNoteDoc(
   const activeTeamIds = teamMentionResolution.validTeamIds;
   const mentionSet = new Set(activeMentionUids);
 
-  const recipientUids = await collectInternalNoteNotificationRecipients(
-    caseItem,
-    authUser.uid,
-    activeMentionUids,
-    activeTeamIds,
-    freshCaseData
-  );
+  const [recipientUids, mentionUserNameMap] = await Promise.all([
+    collectInternalNoteNotificationRecipients(
+      caseItem,
+      authUser.uid,
+      activeMentionUids,
+      activeTeamIds,
+      freshCaseData
+    ),
+    resolveUserNameMap(activeMentionUids),
+  ]);
 
   const noteRef = doc(collection(db, 'cases', caseItem.id, 'internal_notes'));
   const noteBatch = writeBatch(db);
@@ -2147,7 +2624,50 @@ export async function createInternalNoteDoc(
     });
   }
 
-  // Step 1: Commit internal note & case update first
+  const noteActivityChanges: CaseActivityChangeItem[] = [];
+  if (input.adjustSla) {
+    noteActivityChanges.push({
+      field: 'sla_due_at',
+      label: 'ปรับกำหนด SLA',
+      old_value: prevSla,
+      new_value: nextSla,
+    });
+  }
+  if (attachments.length > 0) {
+    noteActivityChanges.push({
+      field: 'attachments',
+      label: 'ไฟล์แนบ',
+      old_value: '',
+      new_value: summarizeAttachments(attachments),
+    });
+  }
+  if (activeTeamIds.length > 0) {
+    noteActivityChanges.push({
+      field: 'mentioned_team_ids',
+      label: 'แท็กทีม',
+      old_value: '',
+      new_value: formatMentionListText(activeTeamIds, teamMentionResolution.teamNameById),
+    });
+  }
+  if (activeMentionUids.length > 0) {
+    noteActivityChanges.push({
+      field: 'mentioned_user_ids',
+      label: 'แท็กผู้ร่วมงาน',
+      old_value: '',
+      new_value: formatMentionListText(activeMentionUids, mentionUserNameMap),
+    });
+  }
+
+  queueCaseActivityLog(noteBatch, caseItem.id, {
+    actionType: 'note_created',
+    actor: { ...authUser, display_name: safeAuthorName },
+    title: input.adjustSla ? 'บันทึก Internal Note พร้อมปรับ SLA' : 'บันทึก Internal Note',
+    summary: content || `แนบไฟล์ ${attachments.length} รายการ`,
+    changes: noteActivityChanges,
+    sourceRefId: noteRef.id,
+  });
+
+  // Step 1: Commit internal note, activity log & case update first
   await noteBatch
     .commit()
     .catch((err) => handleFirestoreError(err, OperationType.WRITE, `cases/${caseItem.id}/internal_notes`));
@@ -2392,7 +2912,63 @@ export async function updateInternalNoteDoc(
     });
   }
 
-  // Step 1: Commit note edit, edit log, and case update
+  const editActivityChanges: CaseActivityChangeItem[] = [];
+  if (content !== note.content) {
+    editActivityChanges.push({
+      field: 'content',
+      label: 'ข้อความ Note',
+      old_value: note.content || '(ไม่มีข้อความ)',
+      new_value: content || '(ไม่มีข้อความ)',
+    });
+  }
+  if (note.sla_changed && nextSla !== note.new_sla_due_at) {
+    editActivityChanges.push({
+      field: 'sla_due_at',
+      label: 'วันครบกำหนด SLA',
+      old_value: note.new_sla_due_at,
+      new_value: nextSla,
+    });
+  }
+  if (attachmentsChanged) {
+    editActivityChanges.push({
+      field: 'attachments',
+      label: 'ไฟล์แนบ Note',
+      old_value: summarizeAttachments(oldAttachments),
+      new_value: summarizeAttachments(nextAttachments),
+    });
+  }
+  if (teamMentionsChanged) {
+    const teamMap = await resolveTeamNameMap([...oldTeamMentions, ...nextTeamMentions]);
+    editActivityChanges.push({
+      field: 'mentioned_team_ids',
+      label: 'แท็กทีม',
+      old_value: formatMentionListText(oldTeamMentions, teamMap),
+      new_value: formatMentionListText(nextTeamMentions, teamMap),
+    });
+  }
+  if (mentionsChanged) {
+    const userMap = await resolveUserNameMap([...oldMentions, ...nextMentions]);
+    editActivityChanges.push({
+      field: 'mentioned_user_ids',
+      label: 'แท็กผู้ร่วมงาน',
+      old_value: formatMentionListText(oldMentions, userMap),
+      new_value: formatMentionListText(nextMentions, userMap),
+    });
+  }
+
+  queueCaseActivityLog(editBatch, caseItem.id, {
+    actionType: 'note_edited',
+    actor: { ...authUser, display_name: safeEditorName },
+    title: 'แก้ไขข้อมูล Internal Note',
+    summary:
+      editActivityChanges.length > 0
+        ? `อัปเดต ${editActivityChanges.map((c) => c.label).join(', ')} (Note เดิมของ ${note.author_name})`
+        : `อัปเดต Internal Note ของ ${note.author_name}`,
+    changes: editActivityChanges,
+    sourceRefId: logRef.id,
+  });
+
+  // Step 1: Commit note edit, edit log, activity log, and case update
   await editBatch
     .commit()
     .catch((err) =>
@@ -2518,30 +3094,79 @@ export async function updateInternalNoteDoc(
 }
 
 export async function deleteInternalNoteDoc(
+  currentUser: UserPublic,
   caseId: string,
-  noteId: string,
-  attachments: NoteAttachment[] = []
+  note: InternalNote
 ): Promise<void> {
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
+    throw new Error('สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
+  }
+  const authUser = await fetchAuthoritativeUserProfile(activeUid, currentUser);
+  if (authUser.role !== 'admin') {
+    throw new Error('อนุญาตเฉพาะผู้ดูแลระบบ (Admin) เท่านั้นที่สามารถลบ Internal Note ได้');
+  }
+
   const logsSnap = await getDocs(
     query(
-      collection(db, 'cases', caseId, 'internal_notes', noteId, 'edit_logs'),
+      collection(db, 'cases', caseId, 'internal_notes', note.id, 'edit_logs'),
       where('case_id', '==', caseId),
-      where('note_id', '==', noteId)
+      where('note_id', '==', note.id)
     )
   ).catch((err) =>
-    handleFirestoreError(err, OperationType.LIST, `cases/${caseId}/internal_notes/${noteId}/edit_logs`)
+    handleFirestoreError(err, OperationType.LIST, `cases/${caseId}/internal_notes/${note.id}/edit_logs`)
   );
 
+  const attachments = sanitizeAttachments(note.attachments ?? []);
   const batch = writeBatch(db);
   for (const logDoc of logsSnap.docs) {
     batch.delete(logDoc.ref);
   }
-  batch.delete(doc(db, 'cases', caseId, 'internal_notes', noteId));
+  batch.delete(doc(db, 'cases', caseId, 'internal_notes', note.id));
+
+  const snapshotChanges: CaseActivityChangeItem[] = [
+    {
+      field: 'content',
+      label: 'ข้อความ Note เดิม',
+      old_value: note.content || '(ไม่มีข้อความ)',
+      new_value: '(ถูกลบออกจากแท็บ Note โดย Admin)',
+    },
+  ];
+  if (note.sla_changed && note.previous_sla_due_at && note.new_sla_due_at) {
+    snapshotChanges.push({
+      field: 'sla_due_at',
+      label: 'SLA ที่เคยปรับใน Note',
+      old_value: note.previous_sla_due_at,
+      new_value: note.new_sla_due_at,
+    });
+  }
+  if (attachments.length > 0) {
+    snapshotChanges.push({
+      field: 'attachments',
+      label: 'ไฟล์แนบใน Note เดิม',
+      old_value: summarizeAttachments(attachments),
+      new_value: '(ถูกลบพร้อม Note)',
+    });
+  }
+
+  const summaryParts = [
+    `ผู้เขียนเดิม: ${note.author_name} (${note.author_role})`,
+    ...(logsSnap.docs.length > 0 ? [`ประวัติแก้ไขก่อนหน้าของ Note นี้ยังอยู่ใน History (${logsSnap.docs.length} ครั้ง)`] : []),
+  ];
+
+  queueCaseActivityLog(batch, caseId, {
+    actionType: 'note_deleted',
+    actor: authUser,
+    title: 'ลบ Internal Note (เก็บข้อมูลเดิมไว้ตรวจสอบย้อนหลัง)',
+    summary: summaryParts.join(' · '),
+    changes: snapshotChanges,
+    sourceRefId: note.id,
+  });
 
   await batch
     .commit()
     .catch((err) =>
-      handleFirestoreError(err, OperationType.DELETE, `cases/${caseId}/internal_notes/${noteId}`)
+      handleFirestoreError(err, OperationType.DELETE, `cases/${caseId}/internal_notes/${note.id}`)
     );
 
   for (const att of attachments) {
@@ -2753,6 +3378,24 @@ export async function createCaseEscalationDoc(
     updated_at: serverTimestamp(),
   });
 
+  queueCaseActivityLog(batch, caseItem.id, {
+    actionType: 'escalation_sent',
+    actor: { ...authUser, display_name: safeFromName, team_name: safeFromTeamName },
+    title: `ส่งต่อเคส (Escalate) → ${targetUser.display_name}`,
+    summary: cleanNote
+      ? `${safeFromName} (${safeFromTeamName}) → ${targetUser.display_name} (${targetUser.team_name}) · หมายเหตุ: ${cleanNote}`
+      : `${safeFromName} (${safeFromTeamName}) → ${targetUser.display_name} (${targetUser.team_name})`,
+    changes: [
+      {
+        field: 'escalation_target',
+        label: 'ส่งต่อถึง',
+        old_value: `${safeFromName} (${safeFromTeamName})`,
+        new_value: `${targetUser.display_name} (${targetUser.team_name})`,
+      },
+    ],
+    sourceRefId: escRef.id,
+  });
+
   await batch
     .commit()
     .catch((err) => handleFirestoreError(err, OperationType.WRITE, `case_escalations/${escRef.id}`));
@@ -2773,9 +3416,11 @@ export async function createCaseEscalationDoc(
 }
 
 export async function acceptCaseEscalationDoc(esc: CaseEscalation): Promise<void> {
-  if (!auth.currentUser?.uid) {
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
     throw new Error('สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
   }
+  const authUser = await fetchAuthoritativeUserProfile(activeUid);
   const batch = writeBatch(db);
   batch.update(doc(db, 'case_escalations', esc.id), {
     status: 'accepted',
@@ -2796,6 +3441,22 @@ export async function acceptCaseEscalationDoc(esc: CaseEscalation): Promise<void
     updated_at: serverTimestamp(),
   });
 
+  queueCaseActivityLog(batch, esc.case_id, {
+    actionType: 'escalation_accepted',
+    actor: authUser,
+    title: 'ตอบรับเคส (Accepted)',
+    summary: `รับเคสจาก ${esc.from_user_name} (${esc.from_team_name}) เข้าดูแลต่อเรียบร้อยแล้ว`,
+    changes: [
+      {
+        field: 'assignee_name',
+        label: 'ผู้รับผิดชอบ',
+        old_value: `${esc.from_user_name} (${esc.from_team_name})`,
+        new_value: `${esc.to_user_name} (${esc.to_team_name})`,
+      },
+    ],
+    sourceRefId: esc.id,
+  });
+
   await batch
     .commit()
     .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `case_escalations/${esc.id}`));
@@ -2805,9 +3466,11 @@ export async function rejectCaseEscalationDoc(
   esc: CaseEscalation,
   rejectReason: string
 ): Promise<void> {
-  if (!auth.currentUser?.uid) {
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
     throw new Error('สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
   }
+  const authUser = await fetchAuthoritativeUserProfile(activeUid);
   const cleanReason = rejectReason.trim().slice(0, 500);
   const batch = writeBatch(db);
   batch.update(doc(db, 'case_escalations', esc.id), {
@@ -2826,15 +3489,39 @@ export async function rejectCaseEscalationDoc(
     updated_at: serverTimestamp(),
   });
 
+  queueCaseActivityLog(batch, esc.case_id, {
+    actionType: 'escalation_rejected',
+    actor: authUser,
+    title: 'ปฏิเสธรับเคส (Reject) — ส่งกลับต้นทาง',
+    summary: cleanReason
+      ? `ส่งคืน ${esc.from_user_name} (${esc.from_team_name}) · เหตุผล: ${cleanReason}`
+      : `ส่งคืนเคสให้ ${esc.from_user_name} (${esc.from_team_name}) ดูแลต่อ`,
+    ...(cleanReason
+      ? {
+          changes: [
+            {
+              field: 'reject_reason',
+              label: 'เหตุผลการส่งคืน',
+              old_value: '',
+              new_value: cleanReason,
+            },
+          ],
+        }
+      : {}),
+    sourceRefId: esc.id,
+  });
+
   await batch
     .commit()
     .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `case_escalations/${esc.id}`));
 }
 
 export async function acknowledgeRejectedEscalationDoc(esc: CaseEscalation): Promise<void> {
-  if (!auth.currentUser?.uid) {
+  const activeUid = auth.currentUser?.uid;
+  if (!activeUid) {
     throw new Error('สิทธิ์เข้าสู่ระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
   }
+  const authUser = await fetchAuthoritativeUserProfile(activeUid);
   const batch = writeBatch(db);
   batch.update(doc(db, 'case_escalations', esc.id), {
     sender_ack_done: true,
@@ -2843,6 +3530,14 @@ export async function acknowledgeRejectedEscalationDoc(esc: CaseEscalation): Pro
   batch.update(doc(db, 'cases', esc.case_id, 'escalation_logs', esc.id), {
     sender_ack_done: true,
     sender_ack_at: serverTimestamp(),
+  });
+
+  queueCaseActivityLog(batch, esc.case_id, {
+    actionType: 'escalation_reject_acked',
+    actor: authUser,
+    title: 'ต้นทางรับทราบการส่งคืน (Reject Acknowledged)',
+    summary: `${esc.from_user_name} (${esc.from_team_name}) กดรับทราบการ Reject คืนเคสจาก ${esc.to_user_name} เรียบร้อยแล้ว`,
+    sourceRefId: esc.id,
   });
 
   await batch

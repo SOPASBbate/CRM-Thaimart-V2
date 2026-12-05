@@ -172,6 +172,7 @@ try {
     ['POST', '/api/webhooks/dispatch'],
     ['POST', '/api/attachments/init'],
     ['POST', '/api/attachments'],
+    ['POST', '/api/attachments/'],
     ['DELETE', '/api/attachments/case_1/att_1'],
     ['POST', '/api/faq/ai-assist'],
   ] as const) {

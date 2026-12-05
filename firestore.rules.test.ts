@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { classifyAttachmentFetchFailure } from './src/components/AttachmentImage.tsx';
+import { classifyAttachmentUploadError } from './src/lib/attachments.ts';
 
 const rulesSource = fs.readFileSync('firestore.rules', 'utf8');
 
@@ -423,9 +424,81 @@ assert.equal(classifyAttachmentFetchFailure(200, 'image/heic'), 'unsupported');
 assert.equal(classifyAttachmentFetchFailure(502, 'text/html'), 'network');
 assert.match(caseModalSource, /<AttachmentImage[\s\S]*variant="gallery"/);
 
-console.log(
-  'Verified all Firestore rule invariants, partial-update guards, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, FAQ & Category rules, TL+ service guards, AttachmentImage diagnostics, and Hybrid Instant FAQ engine.'
+const warmupErr = classifyAttachmentUploadError(
+  200,
+  '<!doctype html><html><head><title>Starting Server...</title></head></html>',
+  'text/html; charset=utf-8'
 );
+assert.equal(warmupErr.kind, 'warmup');
+assert.equal(warmupErr.retryable, true);
+assert.doesNotMatch(warmupErr.message, /ไม่พบบริการรับอัปโหลดไฟล์/);
+
+const cookieRedirectErr = classifyAttachmentUploadError(
+  200,
+  '<html><title>Checking cookies...</title></html>',
+  'text/html',
+  'https://example.run.app/__cookie_check.html?return_url=%2Fapi%2Fattachments'
+);
+assert.equal(cookieRedirectErr.kind, 'session');
+assert.equal(cookieRedirectErr.retryable, false);
+
+const missingEndpointErr = classifyAttachmentUploadError(
+  404,
+  '<html><body>404 Page not found</body></html>',
+  'text/html'
+);
+assert.equal(missingEndpointErr.kind, 'missing_endpoint');
+assert.match(missingEndpointErr.message, /\/api\/attachments/);
+
+const gatewayErr = classifyAttachmentUploadError(503, '', 'text/html');
+assert.equal(gatewayErr.kind, 'warmup');
+assert.equal(gatewayErr.retryable, true);
+
+const tooLargeErr = classifyAttachmentUploadError(413, '', 'text/plain');
+assert.equal(tooLargeErr.kind, 'too_large');
+
+const authErr = classifyAttachmentUploadError(401, '{"error":"กรุณาเข้าสู่ระบบใหม่ก่อนทำรายการ"}', 'application/json');
+assert.equal(authErr.kind, 'auth');
+assert.equal(authErr.message, 'กรุณาเข้าสู่ระบบใหม่ก่อนทำรายการ');
+
+// Verify append-only Case Activity Audit Logs rules, service hooks, and Admin-only delete UI
+assert.match(rulesSource, /match \/activity_logs\/\{logId\}/);
+assert.match(rulesSource, /function isValidCaseActivityActionType\(/);
+assert.match(rulesSource, /function isValidCaseActivityLog\(/);
+assert.match(rulesSource, /function canCreateCaseActivityLog\(/);
+assert.match(rulesSource, /'activity_logs_initialized'/);
+const activityLogsRuleMatch = rulesSource.match(/match \/activity_logs\/\{logId\} \{[\s\S]*?\n      \}/);
+assert.ok(activityLogsRuleMatch, 'activity_logs rule block must exist');
+assert.match(activityLogsRuleMatch[0], /allow update: if false;/);
+assert.match(activityLogsRuleMatch[0], /allow delete: if isAdmin\(\) && isValidId\(caseId\) && isValidId\(logId\);/);
+
+assert.match(serviceSource, /function queueCaseActivityLog\(/);
+assert.match(serviceSource, /export function subscribeCaseActivityLogs\(/);
+assert.match(serviceSource, /export async function deleteCaseHistoryEntryDoc\([\s\S]*?if \(authUser\.role !== 'admin'\)/);
+assert.match(serviceSource, /createCaseDoc[\s\S]*?actionType: 'case_created'/);
+assert.match(serviceSource, /updateCaseDoc[\s\S]*?actionType: 'status_changed'/);
+assert.match(serviceSource, /updateCaseDoc[\s\S]*?actionType: 'sla_changed'/);
+assert.match(serviceSource, /updateCaseDoc[\s\S]*?actionType: 'assignee_changed'/);
+assert.match(serviceSource, /updateCaseDoc[\s\S]*?actionType: 'case_edited'/);
+assert.match(serviceSource, /acknowledgeCaseForUser[\s\S]*?actionType: 'sla_acknowledged'/);
+assert.match(serviceSource, /acknowledgeCasesBulkForUser[\s\S]*?actionType: 'sla_acknowledged'/);
+assert.match(serviceSource, /createInternalNoteDoc[\s\S]*?actionType: 'note_created'/);
+assert.match(serviceSource, /updateInternalNoteDoc[\s\S]*?actionType: 'note_edited'/);
+assert.match(serviceSource, /deleteInternalNoteDoc[\s\S]*?if \(authUser\.role !== 'admin'\)[\s\S]*?actionType: 'note_deleted'/);
+assert.match(serviceSource, /createCaseEscalationDoc[\s\S]*?actionType: 'escalation_sent'/);
+assert.match(serviceSource, /acceptCaseEscalationDoc[\s\S]*?actionType: 'escalation_accepted'/);
+assert.match(serviceSource, /rejectCaseEscalationDoc[\s\S]*?actionType: 'escalation_rejected'/);
+assert.match(serviceSource, /acknowledgeRejectedEscalationDoc[\s\S]*?actionType: 'escalation_reject_acked'/);
+
+assert.match(caseModalSource, /subscribeCaseActivityLogs/);
+assert.match(caseModalSource, /deleteCaseHistoryEntryDoc/);
+assert.match(caseModalSource, /deleteInternalNoteDoc\(currentUser, activeCase\.id, note\)/);
+assert.match(caseModalSource, /\{isAdmin && item\.deletable && item\.deleteTarget &&/);
+
+console.log(
+  'Verified all Firestore rule invariants, partial-update guards, append-only activity audit logs, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, FAQ & Category rules, TL+ service guards, AttachmentImage diagnostics, upload classification, and Hybrid Instant FAQ engine.'
+);
+
 
 
 

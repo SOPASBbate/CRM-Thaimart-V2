@@ -41,11 +41,13 @@ import {
   createCaseEscalationDoc,
   createInternalNoteDoc,
   deleteCaseDoc,
+  deleteCaseHistoryEntryDoc,
   deleteInternalNoteDoc,
   fetchInternalNoteEditLogs,
   formatActionErrorMessage,
   InternalNoteNotificationError,
   subscribeCaseAckHistory,
+  subscribeCaseActivityLogs,
   subscribeCaseEscalationLogs,
   subscribeCaseInternalNotes,
   updateCaseDoc,
@@ -70,6 +72,9 @@ import {
 } from '../lib/sla.ts';
 import type {
   AckHistoryEntry,
+  CaseActivityActionType,
+  CaseActivityChangeItem,
+  CaseActivityLog,
   CaseEscalation,
   CaseEscalationLog,
   CaseItem,
@@ -103,21 +108,40 @@ interface CaseModalProps {
 type CaseModalTab = 'details' | 'history';
 type HistoryFilter = 'all' | 'internal_note' | 'note_edit' | 'escalation' | 'sla' | 'case';
 
+interface HistoryDeleteTarget {
+  activityLogId?: string;
+  legacyAckId?: string;
+  legacyEditLogRef?: { noteId: string; logId: string };
+  legacyEscalationLogId?: string;
+}
+
 interface UnifiedHistoryItem {
   id: string;
   category: 'case' | 'internal_note' | 'note_edit' | 'escalation' | 'sla';
+  actionType?: CaseActivityActionType;
   timestampIso: string;
   timestampMs: number;
   title: string;
   actorLabel?: string;
   description?: string;
   badgeTone: 'blue' | 'indigo' | 'emerald' | 'rose' | 'red' | 'amber' | 'slate';
+  changes?: CaseActivityChangeItem[];
   diffOldContent?: string;
   diffNewContent?: string;
   diffOldSla?: string;
   diffNewSla?: string;
   diffOldAttachments?: string;
   diffNewAttachments?: string;
+  deletable?: boolean;
+  deleteTarget?: HistoryDeleteTarget;
+}
+
+function formatActivityChangeValue(field: string, value: string): string {
+  if (!value) return '';
+  if (field === 'sla_due_at' && /^\d{4}-\d{2}-\d{2}/.test(value)) {
+    return formatThaiDate(value);
+  }
+  return value;
 }
 
 function getDefaultSlaDate(daysAhead = 0): string {
@@ -209,6 +233,10 @@ export const CaseModal: React.FC<CaseModalProps> = ({
 
   const [ackHistory, setAckHistory] = useState<AckHistoryEntry[]>([]);
   const [escalationLogs, setEscalationLogs] = useState<CaseEscalationLog[]>([]);
+  const [activityLogs, setActivityLogs] = useState<CaseActivityLog[]>([]);
+  const [confirmDeleteHistoryId, setConfirmDeleteHistoryId] = useState<string | null>(null);
+  const [deletingHistoryId, setDeletingHistoryId] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -286,6 +314,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
     setError(null);
     setCaseSavedMsg(null);
     setConfirmDelete(false);
+    setConfirmDeleteHistoryId(null);
+    setDeletingHistoryId(null);
+    setHistoryError(null);
     setNoteError(null);
     setNewNoteContent('');
     setNewAttachments([]);
@@ -344,6 +375,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       setTeamId(currentUser.team_id);
       setAckHistory([]);
       setEscalationLogs([]);
+      setActivityLogs([]);
       setNotes([]);
       setEditLogsByNote({});
     }
@@ -420,6 +452,20 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       editingCaseId,
       (logs) => setEscalationLogs(logs),
       () => setEscalationLogs([])
+    );
+    return () => unsub();
+  }, [open, editingCaseId]);
+
+  // Subscribe to real-time append-only Case Activity Audit Logs
+  useEffect(() => {
+    if (!open || !editingCaseId) {
+      setActivityLogs([]);
+      return;
+    }
+    const unsub = subscribeCaseActivityLogs(
+      editingCaseId,
+      (logs) => setActivityLogs(logs),
+      (err) => setHistoryError(err.message || 'ไม่สามารถโหลดประวัติ History ได้')
     );
     return () => unsub();
   }, [open, editingCaseId]);
@@ -568,43 +614,124 @@ export const CaseModal: React.FC<CaseModalProps> = ({
     if (!activeCase) return [];
     const items: UnifiedHistoryItem[] = [];
 
-    // 0. Case creation & closure lifecycle events
-    const creator = allActiveUsers.find((u) => u.uid === activeCase.created_by);
-    const createdMs = new Date(activeCase.created_at).getTime() || 0;
-    const createdDescParts = [
-      `รายละเอียดปัญหา: ${activeCase.issue_summary} · กำหนด SLA ${formatThaiDate(activeCase.sla_due_at)}`,
-    ];
-    if ((activeCase.attachments ?? []).length > 0) {
-      createdDescParts.push(`ไฟล์แนบเริ่มต้น: ${summarizeAttachments(activeCase.attachments)}`);
+    const editLogNoteIdByLogId = new Map<string, string>();
+    for (const [noteId, logs] of Object.entries(editLogsByNote)) {
+      for (const l of logs) {
+        editLogNoteIdByLogId.set(l.id, noteId);
+      }
     }
-    items.push({
-      id: `case-created-${activeCase.id}`,
-      category: 'case',
-      timestampIso: activeCase.created_at,
-      timestampMs: createdMs,
-      title: 'เปิดเคสใหม่ในระบบ',
-      actorLabel: creator
-        ? `${creator.display_name} (${getShortRoleLabel(creator.role)}) · ทีม ${activeCase.team_name}`
-        : `ทีม ${activeCase.team_name}`,
-      description: createdDescParts.join('\n'),
-      badgeTone: 'slate',
-    });
+    const ackIdSet = new Set(ackHistory.map((a) => a.id));
 
-    if (activeCase.status === 'done' && activeCase.resolved_at) {
-      const resolvedMs = new Date(activeCase.resolved_at).getTime() || createdMs + 1;
+    const loggedActionTypes = new Set<CaseActivityActionType>();
+    const loggedAckIds = new Set<string>();
+    const loggedNoteCreatedIds = new Set<string>();
+    const loggedNoteEditIds = new Set<string>();
+    const loggedEscEventKeys = new Set<string>();
+
+    // 0. Append-only persistent Case Activity Audit Logs
+    for (const log of activityLogs) {
+      loggedActionTypes.add(log.action_type);
+      if (log.action_type === 'sla_acknowledged' && log.source_ref_id) {
+        loggedAckIds.add(log.source_ref_id);
+      } else if (log.action_type === 'note_created' && log.source_ref_id) {
+        loggedNoteCreatedIds.add(log.source_ref_id);
+      } else if (log.action_type === 'note_edited' && log.source_ref_id) {
+        loggedNoteEditIds.add(log.source_ref_id);
+      } else if (log.action_type.startsWith('escalation_') && log.source_ref_id) {
+        loggedEscEventKeys.add(`${log.action_type}:${log.source_ref_id}`);
+      }
+
+      let category: UnifiedHistoryItem['category'] = 'case';
+      let badgeTone: UnifiedHistoryItem['badgeTone'] = 'slate';
+
+      switch (log.action_type) {
+        case 'case_created':
+          category = 'case';
+          badgeTone = 'slate';
+          break;
+        case 'status_changed': {
+          category = 'case';
+          const isClosed = log.changes.some(
+            (c) => c.field === 'status' && c.new_value === 'ปิดเคสแล้ว'
+          );
+          badgeTone = isClosed ? 'emerald' : 'blue';
+          break;
+        }
+        case 'assignee_changed':
+          category = 'case';
+          badgeTone = 'indigo';
+          break;
+        case 'case_edited':
+          category = 'case';
+          badgeTone = 'amber';
+          break;
+        case 'sla_changed':
+          category = 'sla';
+          badgeTone = 'blue';
+          break;
+        case 'sla_acknowledged':
+          category = 'sla';
+          badgeTone =
+            log.title.includes('เกิน') || log.title.includes('ถึง') ? 'red' : 'amber';
+          break;
+        case 'note_created':
+          category = 'internal_note';
+          badgeTone = 'blue';
+          break;
+        case 'note_edited':
+          category = 'note_edit';
+          badgeTone = 'amber';
+          break;
+        case 'note_deleted':
+          category = 'note_edit';
+          badgeTone = 'rose';
+          break;
+        case 'escalation_sent':
+          category = 'escalation';
+          badgeTone = 'indigo';
+          break;
+        case 'escalation_accepted':
+          category = 'escalation';
+          badgeTone = 'emerald';
+          break;
+        case 'escalation_rejected':
+          category = 'escalation';
+          badgeTone = 'rose';
+          break;
+        case 'escalation_reject_acked':
+          category = 'escalation';
+          badgeTone = 'slate';
+          break;
+      }
+
+      const deleteTarget: HistoryDeleteTarget = { activityLogId: log.id };
+      if (log.action_type === 'sla_acknowledged' && log.source_ref_id && ackIdSet.has(log.source_ref_id)) {
+        deleteTarget.legacyAckId = log.source_ref_id;
+      }
+      if (log.action_type === 'note_edited' && log.source_ref_id) {
+        const mappedNoteId = editLogNoteIdByLogId.get(log.source_ref_id);
+        if (mappedNoteId) {
+          deleteTarget.legacyEditLogRef = { noteId: mappedNoteId, logId: log.source_ref_id };
+        }
+      }
+
       items.push({
-        id: `case-resolved-${activeCase.id}-${activeCase.resolved_at}`,
-        category: 'case',
-        timestampIso: activeCase.resolved_at,
-        timestampMs: resolvedMs,
-        title: 'ปิดเคสสำเร็จแล้ว',
-        actorLabel: `${activeCase.assignee_name} (${activeCase.team_name})`,
-        description: 'สถานะถูกเปลี่ยนเป็น ปิดเคสแล้ว (เริ่มนับเวลาเก็บข้อมูล 15 วัน)',
-        badgeTone: 'emerald',
+        id: `act-${log.id}`,
+        category,
+        actionType: log.action_type,
+        timestampIso: log.created_at,
+        timestampMs: new Date(log.created_at).getTime() || 0,
+        title: log.title,
+        actorLabel: `${log.actor_name} (${getShortRoleLabel(log.actor_role)})`,
+        description: log.summary || undefined,
+        badgeTone,
+        changes: log.changes,
+        deletable: true,
+        deleteTarget,
       });
     }
 
-    // 1. SLA Overdue timestamp event (if SLA date passed before resolution or currently overdue)
+    // 1. SLA Overdue computed milestone indicator (system state indicator)
     const overdueStartIso = computeOverdueStartIso(activeCase.sla_due_at);
     if (overdueStartIso) {
       const overdueStartMs = new Date(overdueStartIso).getTime();
@@ -623,165 +750,225 @@ export const CaseModal: React.FC<CaseModalProps> = ({
           title: 'เคสเกินกำหนด SLA',
           description: `ครบกำหนดวันที่ ${formatThaiDate(activeCase.sla_due_at)} — ระบบเปลี่ยนสถานะเป็นเกิน SLA`,
           badgeTone: 'red',
+          deletable: false,
         });
       }
     }
 
-    // 2. SLA Acknowledgments
-    for (const ack of ackHistory) {
-      const ms = new Date(ack.ack_at).getTime() || 0;
-      const isOverdueAck = ack.ack_level === 'overdue' || ack.ack_level === 'due_reached';
-      items.push({
-        id: `ack-${ack.id}`,
-        category: 'sla',
-        timestampIso: ack.ack_at,
-        timestampMs: ms,
-        title: getAckLevelText(ack.ack_level),
-        actorLabel: ack.user_name,
-        description: ack.note ? `หมายเหตุ: ${ack.note}` : undefined,
-        badgeTone: isOverdueAck ? 'red' : 'amber',
-      });
-    }
-
-    // 3. Internal Note Creations (every note added to the case)
-    for (const note of notes) {
-      const noteCreatedMs = new Date(note.created_at).getTime() || 0;
-      const noteEditLogs = editLogsByNote[note.id] ?? [];
-      const oldestEdit =
-        noteEditLogs.length > 0 ? noteEditLogs[noteEditLogs.length - 1] : undefined;
-
-      const initialContent = oldestEdit ? oldestEdit.old_content : note.content;
-      const initialNewSla = oldestEdit ? oldestEdit.old_sla_due_at : note.new_sla_due_at;
-      const initialAttachmentsSummary =
-        oldestEdit && oldestEdit.old_attachments_summary !== undefined
-          ? oldestEdit.old_attachments_summary === 'ไม่มีไฟล์แนบ'
-            ? ''
-            : oldestEdit.old_attachments_summary
-          : (note.attachments ?? []).length > 0
-            ? summarizeAttachments(note.attachments)
-            : '';
-
-      const descParts: string[] = [];
-      if (initialContent) {
-        descParts.push(initialContent);
-      }
-      if (note.sla_changed && note.previous_sla_due_at && initialNewSla) {
-        descParts.push(
-          `ปรับ SLA: ${formatThaiDate(note.previous_sla_due_at)} → ${formatThaiDate(initialNewSla)}`
-        );
-      }
-      if (initialAttachmentsSummary) {
-        descParts.push(`ไฟล์แนบ: ${initialAttachmentsSummary}`);
-      }
-      if (note.mentioned_team_ids && note.mentioned_team_ids.length > 0) {
-        const mentionedTeamNames = note.mentioned_team_ids
-          .map((tid) => teams.find((t) => t.id === tid)?.name)
-          .filter((name): name is string => Boolean(name));
-        if (mentionedTeamNames.length > 0) {
-          descParts.push(`แท็กทีม: ${mentionedTeamNames.map((n) => `@${n}`).join(', ')}`);
+    // 2. Legacy fallbacks ONLY for historical cases created before persistent activity_logs existed
+    if (!activeCase.activity_logs_initialized) {
+      if (!loggedActionTypes.has('case_created')) {
+        const creator = allActiveUsers.find((u) => u.uid === activeCase.created_by);
+        const createdMs = new Date(activeCase.created_at).getTime() || 0;
+        const createdDescParts = [
+          `รายละเอียดปัญหา: ${activeCase.issue_summary} · กำหนด SLA ${formatThaiDate(activeCase.sla_due_at)}`,
+        ];
+        if ((activeCase.attachments ?? []).length > 0) {
+          createdDescParts.push(`ไฟล์แนบเริ่มต้น: ${summarizeAttachments(activeCase.attachments)}`);
         }
-      }
-      if (note.mentioned_user_ids && note.mentioned_user_ids.length > 0) {
-        const mentionedNames = note.mentioned_user_ids
-          .map((uid) => allActiveUsers.find((u) => u.uid === uid)?.display_name)
-          .filter((name): name is string => Boolean(name));
-        if (mentionedNames.length > 0) {
-          descParts.push(`แท็กผู้ร่วมงาน: ${mentionedNames.map((n) => `@${n}`).join(', ')}`);
-        }
-      }
-
-      items.push({
-        id: `note-create-${note.id}`,
-        category: 'internal_note',
-        timestampIso: note.created_at,
-        timestampMs: noteCreatedMs,
-        title: note.sla_changed
-          ? 'บันทึก Internal Note พร้อมปรับ SLA'
-          : 'บันทึก Internal Note',
-        actorLabel: `${note.author_name} (${getShortRoleLabel(note.author_role)})`,
-        description: descParts.length > 0 ? descParts.join('\n') : undefined,
-        badgeTone: 'blue',
-      });
-    }
-
-    // 4. Internal Note Edit Logs
-    for (const logs of Object.values(editLogsByNote)) {
-      for (const log of logs) {
-        const ms = new Date(log.edited_at).getTime() || 0;
-        const hasAttachmentDiff =
-          (log.old_attachments_summary !== undefined || log.new_attachments_summary !== undefined) &&
-          log.old_attachments_summary !== log.new_attachments_summary;
         items.push({
-          id: `note-edit-${log.id}`,
-          category: 'note_edit',
-          timestampIso: log.edited_at,
-          timestampMs: ms,
-          title: 'แก้ไขข้อมูล Internal Note',
-          actorLabel: `${log.editor_name} (${getShortRoleLabel(log.editor_role)})`,
-          badgeTone: 'amber',
-          diffOldContent: log.old_content !== log.new_content ? log.old_content : undefined,
-          diffNewContent: log.old_content !== log.new_content ? log.new_content : undefined,
-          diffOldSla: log.old_sla_due_at !== log.new_sla_due_at ? log.old_sla_due_at : undefined,
-          diffNewSla: log.old_sla_due_at !== log.new_sla_due_at ? log.new_sla_due_at : undefined,
-          diffOldAttachments: hasAttachmentDiff ? log.old_attachments_summary : undefined,
-          diffNewAttachments: hasAttachmentDiff ? log.new_attachments_summary : undefined,
+          id: `case-created-${activeCase.id}`,
+          category: 'case',
+          timestampIso: activeCase.created_at,
+          timestampMs: createdMs,
+          title: 'เปิดเคสใหม่ในระบบ',
+          actorLabel: creator
+            ? `${creator.display_name} (${getShortRoleLabel(creator.role)}) · ทีม ${activeCase.team_name}`
+            : `ทีม ${activeCase.team_name}`,
+          description: createdDescParts.join('\n'),
+          badgeTone: 'slate',
+          deletable: false,
         });
       }
-    }
 
-    // 4. Escalation send & outcome logs
-    for (const esc of escalationLogs) {
-      const createdMs = new Date(esc.created_at).getTime() || 0;
-      items.push({
-        id: `esc-send-${esc.id}`,
-        category: 'escalation',
-        timestampIso: esc.created_at,
-        timestampMs: createdMs,
-        title: `ส่งต่อเคส (Escalate) → ${esc.to_user_name}`,
-        actorLabel: `${esc.from_user_name} (${esc.from_team_name}) → ${esc.to_user_name} (${esc.to_team_name})`,
-        description: esc.note ? `หมายเหตุ: ${esc.note}` : undefined,
-        badgeTone: 'indigo',
-      });
-
-      if (esc.status === 'accepted') {
-        const updatedMs = new Date(esc.updated_at).getTime() || createdMs + 1;
+      if (activeCase.status === 'done' && activeCase.resolved_at && !loggedActionTypes.has('status_changed')) {
+        const createdMs = new Date(activeCase.created_at).getTime() || 0;
+        const resolvedMs = new Date(activeCase.resolved_at).getTime() || createdMs + 1;
         items.push({
-          id: `esc-acc-${esc.id}`,
-          category: 'escalation',
-          timestampIso: esc.updated_at,
-          timestampMs: updatedMs,
-          title: `ตอบรับเคส (Accepted)`,
-          actorLabel: `${esc.to_user_name} (${esc.to_team_name})`,
-          description: `รับเคสจาก ${esc.from_user_name} เข้าดูแลต่อเรียบร้อยแล้ว`,
+          id: `case-resolved-${activeCase.id}-${activeCase.resolved_at}`,
+          category: 'case',
+          timestampIso: activeCase.resolved_at,
+          timestampMs: resolvedMs,
+          title: 'ปิดเคสสำเร็จแล้ว',
+          actorLabel: `${activeCase.assignee_name} (${activeCase.team_name})`,
+          description: 'สถานะถูกเปลี่ยนเป็น ปิดเคสแล้ว (เริ่มนับเวลาเก็บข้อมูล 15 วัน)',
           badgeTone: 'emerald',
+          deletable: false,
         });
-      } else if (esc.status === 'rejected') {
-        const updatedMs = new Date(esc.updated_at).getTime() || createdMs + 1;
-        items.push({
-          id: `esc-rej-${esc.id}`,
-          category: 'escalation',
-          timestampIso: esc.updated_at,
-          timestampMs: updatedMs,
-          title: `ปฏิเสธรับเคส (Reject) — ส่งกลับต้นทาง`,
-          actorLabel: `${esc.to_user_name} (${esc.to_team_name}) → ${esc.from_user_name}`,
-          description: esc.reject_reason
-            ? `เหตุผลการส่งคืน: ${esc.reject_reason}`
-            : 'เคสถูกส่งกลับให้ผู้ส่งเดิมดูแลต่อ',
-          badgeTone: 'rose',
-        });
+      }
 
-        if (esc.sender_ack_done && esc.sender_ack_at) {
-          const ackMs = new Date(esc.sender_ack_at).getTime() || updatedMs + 1;
+      for (const ack of ackHistory) {
+        if (loggedAckIds.has(ack.id)) continue;
+        const ms = new Date(ack.ack_at).getTime() || 0;
+        const isOverdueAck = ack.ack_level === 'overdue' || ack.ack_level === 'due_reached';
+        items.push({
+          id: `ack-${ack.id}`,
+          category: 'sla',
+          timestampIso: ack.ack_at,
+          timestampMs: ms,
+          title: getAckLevelText(ack.ack_level),
+          actorLabel: ack.user_name,
+          description: ack.note ? `หมายเหตุ: ${ack.note}` : undefined,
+          badgeTone: isOverdueAck ? 'red' : 'amber',
+          deletable: true,
+          deleteTarget: { legacyAckId: ack.id },
+        });
+      }
+
+      for (const note of notes) {
+        if (loggedNoteCreatedIds.has(note.id)) continue;
+        const noteCreatedMs = new Date(note.created_at).getTime() || 0;
+        const noteEditLogs = editLogsByNote[note.id] ?? [];
+        const oldestEdit =
+          noteEditLogs.length > 0 ? noteEditLogs[noteEditLogs.length - 1] : undefined;
+
+        const initialContent = oldestEdit ? oldestEdit.old_content : note.content;
+        const initialNewSla = oldestEdit ? oldestEdit.old_sla_due_at : note.new_sla_due_at;
+        const initialAttachmentsSummary =
+          oldestEdit && oldestEdit.old_attachments_summary !== undefined
+            ? oldestEdit.old_attachments_summary === 'ไม่มีไฟล์แนบ'
+              ? ''
+              : oldestEdit.old_attachments_summary
+            : (note.attachments ?? []).length > 0
+              ? summarizeAttachments(note.attachments)
+              : '';
+
+        const descParts: string[] = [];
+        if (initialContent) {
+          descParts.push(initialContent);
+        }
+        if (note.sla_changed && note.previous_sla_due_at && initialNewSla) {
+          descParts.push(
+            `ปรับ SLA: ${formatThaiDate(note.previous_sla_due_at)} → ${formatThaiDate(initialNewSla)}`
+          );
+        }
+        if (initialAttachmentsSummary) {
+          descParts.push(`ไฟล์แนบ: ${initialAttachmentsSummary}`);
+        }
+        if (note.mentioned_team_ids && note.mentioned_team_ids.length > 0) {
+          const mentionedTeamNames = note.mentioned_team_ids
+            .map((tid) => teams.find((t) => t.id === tid)?.name)
+            .filter((name): name is string => Boolean(name));
+          if (mentionedTeamNames.length > 0) {
+            descParts.push(`แท็กทีม: ${mentionedTeamNames.map((n) => `@${n}`).join(', ')}`);
+          }
+        }
+        if (note.mentioned_user_ids && note.mentioned_user_ids.length > 0) {
+          const mentionedNames = note.mentioned_user_ids
+            .map((uid) => allActiveUsers.find((u) => u.uid === uid)?.display_name)
+            .filter((name): name is string => Boolean(name));
+          if (mentionedNames.length > 0) {
+            descParts.push(`แท็กผู้ร่วมงาน: ${mentionedNames.map((n) => `@${n}`).join(', ')}`);
+          }
+        }
+
+        items.push({
+          id: `note-create-${note.id}`,
+          category: 'internal_note',
+          timestampIso: note.created_at,
+          timestampMs: noteCreatedMs,
+          title: note.sla_changed
+            ? 'บันทึก Internal Note พร้อมปรับ SLA'
+            : 'บันทึก Internal Note',
+          actorLabel: `${note.author_name} (${getShortRoleLabel(note.author_role)})`,
+          description: descParts.length > 0 ? descParts.join('\n') : undefined,
+          badgeTone: 'blue',
+          deletable: false,
+        });
+      }
+
+      for (const logs of Object.values(editLogsByNote)) {
+        for (const log of logs) {
+          if (loggedNoteEditIds.has(log.id)) continue;
+          const ms = new Date(log.edited_at).getTime() || 0;
+          const hasAttachmentDiff =
+            (log.old_attachments_summary !== undefined || log.new_attachments_summary !== undefined) &&
+            log.old_attachments_summary !== log.new_attachments_summary;
           items.push({
-            id: `esc-sender-ack-${esc.id}`,
-            category: 'escalation',
-            timestampIso: esc.sender_ack_at,
-            timestampMs: ackMs,
-            title: 'ต้นทางรับทราบการส่งคืน (Reject Acknowledged)',
-            actorLabel: `${esc.from_user_name} (${esc.from_team_name})`,
-            description: 'ผู้ส่งต้นทางกดรับทราบการ Reject คืนเคสเรียบร้อยแล้ว',
-            badgeTone: 'slate',
+            id: `note-edit-${log.id}`,
+            category: 'note_edit',
+            timestampIso: log.edited_at,
+            timestampMs: ms,
+            title: 'แก้ไขข้อมูล Internal Note',
+            actorLabel: `${log.editor_name} (${getShortRoleLabel(log.editor_role)})`,
+            badgeTone: 'amber',
+            diffOldContent: log.old_content !== log.new_content ? log.old_content : undefined,
+            diffNewContent: log.old_content !== log.new_content ? log.new_content : undefined,
+            diffOldSla: log.old_sla_due_at !== log.new_sla_due_at ? log.old_sla_due_at : undefined,
+            diffNewSla: log.old_sla_due_at !== log.new_sla_due_at ? log.new_sla_due_at : undefined,
+            diffOldAttachments: hasAttachmentDiff ? log.old_attachments_summary : undefined,
+            diffNewAttachments: hasAttachmentDiff ? log.new_attachments_summary : undefined,
+            deletable: true,
+            deleteTarget: { legacyEditLogRef: { noteId: log.note_id, logId: log.id } },
           });
+        }
+      }
+
+      for (const esc of escalationLogs) {
+        const createdMs = new Date(esc.created_at).getTime() || 0;
+        if (!loggedEscEventKeys.has(`escalation_sent:${esc.id}`)) {
+          items.push({
+            id: `esc-send-${esc.id}`,
+            category: 'escalation',
+            timestampIso: esc.created_at,
+            timestampMs: createdMs,
+            title: `ส่งต่อเคส (Escalate) → ${esc.to_user_name}`,
+            actorLabel: `${esc.from_user_name} (${esc.from_team_name}) → ${esc.to_user_name} (${esc.to_team_name})`,
+            description: esc.note ? `หมายเหตุ: ${esc.note}` : undefined,
+            badgeTone: 'indigo',
+            deletable: esc.status !== 'pending',
+            deleteTarget: esc.status !== 'pending' ? { legacyEscalationLogId: esc.id } : undefined,
+          });
+        }
+
+        if (esc.status === 'accepted' && !loggedEscEventKeys.has(`escalation_accepted:${esc.id}`)) {
+          const updatedMs = new Date(esc.updated_at).getTime() || createdMs + 1;
+          items.push({
+            id: `esc-acc-${esc.id}`,
+            category: 'escalation',
+            timestampIso: esc.updated_at,
+            timestampMs: updatedMs,
+            title: `ตอบรับเคส (Accepted)`,
+            actorLabel: `${esc.to_user_name} (${esc.to_team_name})`,
+            description: `รับเคสจาก ${esc.from_user_name} เข้าดูแลต่อเรียบร้อยแล้ว`,
+            badgeTone: 'emerald',
+            deletable: true,
+            deleteTarget: { legacyEscalationLogId: esc.id },
+          });
+        } else if (esc.status === 'rejected') {
+          const updatedMs = new Date(esc.updated_at).getTime() || createdMs + 1;
+          if (!loggedEscEventKeys.has(`escalation_rejected:${esc.id}`)) {
+            items.push({
+              id: `esc-rej-${esc.id}`,
+              category: 'escalation',
+              timestampIso: esc.updated_at,
+              timestampMs: updatedMs,
+              title: `ปฏิเสธรับเคส (Reject) — ส่งกลับต้นทาง`,
+              actorLabel: `${esc.to_user_name} (${esc.to_team_name}) → ${esc.from_user_name}`,
+              description: esc.reject_reason
+                ? `เหตุผลการส่งคืน: ${esc.reject_reason}`
+                : 'เคสถูกส่งกลับให้ผู้ส่งเดิมดูแลต่อ',
+              badgeTone: 'rose',
+              deletable: true,
+              deleteTarget: { legacyEscalationLogId: esc.id },
+            });
+          }
+
+          if (esc.sender_ack_done && esc.sender_ack_at && !loggedEscEventKeys.has(`escalation_reject_acked:${esc.id}`)) {
+            const ackMs = new Date(esc.sender_ack_at).getTime() || updatedMs + 1;
+            items.push({
+              id: `esc-sender-ack-${esc.id}`,
+              category: 'escalation',
+              timestampIso: esc.sender_ack_at,
+              timestampMs: ackMs,
+              title: 'ต้นทางรับทราบการส่งคืน (Reject Acknowledged)',
+              actorLabel: `${esc.from_user_name} (${esc.from_team_name})`,
+              description: 'ผู้ส่งต้นทางกดรับทราบการ Reject คืนเคสเรียบร้อยแล้ว',
+              badgeTone: 'slate',
+              deletable: true,
+              deleteTarget: { legacyEscalationLogId: esc.id },
+            });
+          }
         }
       }
     }
@@ -790,7 +977,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       historySortAsc ? a.timestampMs - b.timestampMs : b.timestampMs - a.timestampMs
     );
     return items;
-  }, [activeCase, allActiveUsers, teams, ackHistory, notes, editLogsByNote, escalationLogs, historySortAsc, timelineDayMs]);
+  }, [activeCase, activityLogs, allActiveUsers, teams, ackHistory, notes, editLogsByNote, escalationLogs, historySortAsc, timelineDayMs]);
 
   const filteredHistory = useMemo(() => {
     if (historyFilter === 'all') return unifiedHistory;
@@ -1406,12 +1593,26 @@ export const CaseModal: React.FC<CaseModalProps> = ({
     setNoteError(null);
     setSavingNoteEdit(true);
     try {
-      await deleteInternalNoteDoc(activeCase.id, note.id, note.attachments ?? []);
+      await deleteInternalNoteDoc(currentUser, activeCase.id, note);
       setConfirmDeleteNoteId(null);
     } catch (err) {
       setNoteError(formatActionErrorMessage(err, 'ไม่สามารถลบ Internal Note ได้'));
     } finally {
       setSavingNoteEdit(false);
+    }
+  };
+
+  const handleDeleteHistoryItem = async (item: UnifiedHistoryItem) => {
+    if (!activeCase || !isAdmin || !item.deletable || !item.deleteTarget) return;
+    setHistoryError(null);
+    setDeletingHistoryId(item.id);
+    try {
+      await deleteCaseHistoryEntryDoc(currentUser, activeCase.id, item.deleteTarget);
+      setConfirmDeleteHistoryId(null);
+    } catch (err) {
+      setHistoryError(formatActionErrorMessage(err, 'ไม่สามารถลบรายการ Log ใน History ได้'));
+    } finally {
+      setDeletingHistoryId(null);
     }
   };
 
@@ -3566,10 +3767,11 @@ export const CaseModal: React.FC<CaseModalProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200">
                 <div>
                   <h3 className="text-sm font-semibold text-slate-900">
-                    ประวัติเหตุการณ์ทั้งหมดของเคส (History)
+                    ประวัติเหตุการณ์ทั้งหมดของเคส (Audit History)
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    รวมประวัติการเปิด/ปิดเคส, การบันทึกและแก้ไข Internal Note, การกดรับทราบ SLA, เวลาเกิน SLA และการส่งต่อ Escalate ไล่ลำดับตามวันและเวลา
+                    บันทึก Log ทุกการเปลี่ยนแปลงแบบต่อท้าย (Append-only) ทั้งการปรับสถานะ, แก้ไขข้อมูล, ปรับ SLA, โอนย้ายทีม, Internal Note, การส่งต่อ และรับทราบ SLA เพื่อใช้ตรวจสอบย้อนหลัง
+                    {isAdmin && ' (สิทธิ์ Admin สามารถกดปุ่มลบเฉพาะ Log ที่ต้องการได้)'}
                   </p>
                 </div>
 
@@ -3582,18 +3784,28 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                 </button>
               </div>
 
+              {historyError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                  {historyError}
+                </div>
+              )}
+
               {/* Filter Tabs */}
               <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
                 {(
                   [
                     { id: 'all', label: `ทั้งหมด (${unifiedHistory.length})` },
                     {
+                      id: 'case',
+                      label: `สถานะ / ข้อมูลเคส (${unifiedHistory.filter((i) => i.category === 'case').length})`,
+                    },
+                    {
                       id: 'internal_note',
                       label: `Internal Note (${unifiedHistory.filter((i) => i.category === 'internal_note').length})`,
                     },
                     {
                       id: 'note_edit',
-                      label: `แก้ไข Note (${unifiedHistory.filter((i) => i.category === 'note_edit').length})`,
+                      label: `แก้ไข / ลบ Note (${unifiedHistory.filter((i) => i.category === 'note_edit').length})`,
                     },
                     {
                       id: 'escalation',
@@ -3601,11 +3813,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                     },
                     {
                       id: 'sla',
-                      label: `รับทราบ / เกิน SLA (${unifiedHistory.filter((i) => i.category === 'sla').length})`,
-                    },
-                    {
-                      id: 'case',
-                      label: `สถานะเคส (${unifiedHistory.filter((i) => i.category === 'case').length})`,
+                      label: `SLA / รับทราบ (${unifiedHistory.filter((i) => i.category === 'sla').length})`,
                     },
                   ] as const
                 ).map((f) => (
@@ -3636,6 +3844,12 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                         if (item.badgeTone === 'emerald') {
                           return <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />;
                         }
+                        if (item.badgeTone === 'indigo') {
+                          return <ArrowRightLeft className="w-4 h-4 text-indigo-600 shrink-0" />;
+                        }
+                        if (item.badgeTone === 'amber' || item.badgeTone === 'blue') {
+                          return <Edit3 className="w-4 h-4 text-blue-600 shrink-0" />;
+                        }
                         return <Clock className="w-4 h-4 text-slate-600 shrink-0" />;
                       }
                       if (item.category === 'internal_note') {
@@ -3654,10 +3868,16 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                         return <Send className="w-4 h-4 text-indigo-600 shrink-0" />;
                       }
                       if (item.category === 'note_edit') {
+                        if (item.badgeTone === 'rose') {
+                          return <Trash2 className="w-4 h-4 text-rose-600 shrink-0" />;
+                        }
                         return <Edit3 className="w-4 h-4 text-amber-600 shrink-0" />;
                       }
                       if (item.badgeTone === 'red') {
                         return <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />;
+                      }
+                      if (item.badgeTone === 'blue') {
+                        return <Calendar className="w-4 h-4 text-blue-600 shrink-0" />;
                       }
                       return <Clock className="w-4 h-4 text-amber-600 shrink-0" />;
                     };
@@ -3677,16 +3897,59 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                                   ? 'text-amber-800'
                                   : 'text-slate-900';
 
+                    const hasChanges = Boolean(item.changes && item.changes.length > 0);
+                    const hasLegacyDiffs =
+                      item.diffOldContent !== undefined ||
+                      item.diffOldSla !== undefined ||
+                      item.diffOldAttachments !== undefined;
+
                     return (
                       <div key={item.id} className="p-4 space-y-1.5">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0">
                             {renderIcon()}
                             <span className={`text-xs font-semibold ${titleColor}`}>{item.title}</span>
                           </div>
-                          <span className="text-xs font-mono text-slate-500 tabular-nums shrink-0">
-                            {formatThaiDateTime(item.timestampIso)}
-                          </span>
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <span className="text-xs font-mono text-slate-500 tabular-nums">
+                              {formatThaiDateTime(item.timestampIso)}
+                            </span>
+                            {isAdmin && item.deletable && item.deleteTarget && (
+                              confirmDeleteHistoryId === item.id ? (
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={deletingHistoryId === item.id}
+                                    onClick={() => handleDeleteHistoryItem(item)}
+                                    className="rounded bg-red-600 hover:bg-red-700 disabled:opacity-50 px-2 py-0.5 text-[11px] font-medium text-white cursor-pointer"
+                                  >
+                                    {deletingHistoryId === item.id ? 'กำลังลบ...' : 'ยืนยันลบ'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={deletingHistoryId === item.id}
+                                    onClick={() => setConfirmDeleteHistoryId(null)}
+                                    className="rounded border border-slate-300 bg-white hover:bg-slate-50 px-2 py-0.5 text-[11px] text-slate-600 cursor-pointer"
+                                  >
+                                    ยกเลิก
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setHistoryError(null);
+                                    setConfirmDeleteHistoryId(item.id);
+                                  }}
+                                  title="ลบรายการ Log นี้ออกจาก History (เฉพาะ Admin)"
+                                  className="inline-flex items-center gap-1 rounded border border-red-200 bg-white hover:bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>ลบ Log</span>
+                                </button>
+                              )
+                            )}
+                          </div>
                         </div>
 
                         {item.actorLabel && (
@@ -3701,9 +3964,48 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                           </div>
                         )}
 
-                        {(item.diffOldContent !== undefined ||
-                          item.diffOldSla !== undefined ||
-                          item.diffOldAttachments !== undefined) && (
+                        {hasChanges && (
+                          <div
+                            className={`ml-6 mt-1.5 rounded-md border p-2.5 space-y-1.5 text-xs ${
+                              item.badgeTone === 'rose'
+                                ? 'border-rose-200 bg-rose-50/50'
+                                : item.badgeTone === 'amber'
+                                  ? 'border-amber-200 bg-amber-50/50'
+                                  : 'border-slate-200 bg-slate-50/70'
+                            }`}
+                          >
+                            {item.changes!.map((chg, idx) => {
+                              const formattedOld = formatActivityChangeValue(chg.field, chg.old_value);
+                              const formattedNew = formatActivityChangeValue(chg.field, chg.new_value);
+                              if (formattedOld && formattedNew) {
+                                return (
+                                  <div key={`${item.id}-chg-${idx}`} className="space-y-0.5">
+                                    <div className="font-semibold text-slate-700">{chg.label}</div>
+                                    <div className="flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-2 pl-2">
+                                      <span className="text-red-700 whitespace-pre-wrap">
+                                        จากเดิม: {formattedOld}
+                                      </span>
+                                      <span className="hidden sm:inline text-slate-400">→</span>
+                                      <span className="text-emerald-800 font-medium whitespace-pre-wrap">
+                                        เป็น: {formattedNew}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              }
+                              return (
+                                <div key={`${item.id}-chg-${idx}`} className="text-slate-700">
+                                  <span className="font-semibold">{chg.label}:</span>{' '}
+                                  <span className="whitespace-pre-wrap">
+                                    {formattedNew || formattedOld}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {hasLegacyDiffs && (
                           <div className="ml-6 mt-1.5 rounded-md border border-amber-200 bg-amber-50/50 p-2.5 space-y-1 text-xs">
                             {item.diffOldContent !== undefined && item.diffNewContent !== undefined && (
                               <>
