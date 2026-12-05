@@ -4,16 +4,18 @@
  * single-shot & chunked attachment lifecycle, token enforcement, Range downloads, and deletion.
  */
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { createAppServer } from './server.ts';
+import { computeLarkWebhookSign, createAppServer } from './server.ts';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-desk-server-test-'));
 const originalFetch = globalThis.fetch;
 
 const webhookReceived: Array<{ url: string; body: Record<string, unknown> }> = [];
+let simulateLarkBodyError = false;
 
 // Intercept outbound Identity Toolkit / Firestore / Webhook fetch calls cleanly without network access
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -136,6 +138,26 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
       body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
     });
     return new Response(null, { status: 204 });
+  }
+
+  if (
+    url.startsWith('https://open.larksuite.com/open-apis/bot/v2/hook/') ||
+    url.startsWith('https://open.feishu.cn/open-apis/bot/v2/hook/')
+  ) {
+    webhookReceived.push({
+      url,
+      body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+    });
+    if (simulateLarkBodyError) {
+      return new Response(JSON.stringify({ code: 19024, msg: 'Key Words Not Found' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ StatusCode: 0, StatusMessage: 'success', code: 0, msg: 'success' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
   }
 
   return new Response('Unexpected outbound fetch: ' + url, { status: 500 });
@@ -447,6 +469,135 @@ try {
   assert.equal(dispatch2.status, 200);
   assert.deepEqual(await dispatch2.json(), { ok: true, sent: 0 });
   assert.equal(webhookReceived.length, 1);
+
+  // 6. Lark / Feishu Custom Bot v2 Interactive Card, HMAC-SHA256 Signature, HTTP-200 error inspection & extra events
+  const larkSecret = 'lark-signing-secret-xyz-123';
+  const saveLarkWebhook = await originalFetch(`${baseUrl}/api/admin/webhooks/chat_2`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer token-admin', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      webhook_url: 'https://open.larksuite.com/open-apis/bot/v2/hook/lark-hook-secret-9999',
+      signing_secret: larkSecret,
+      enabled: true,
+      events: [
+        'escalation',
+        'mention',
+        'sla_due',
+        'sla_overdue',
+        'case_created',
+        'escalation_outcome',
+        'note_added',
+        'case_status_changed',
+      ],
+    }),
+  });
+  assert.equal(saveLarkWebhook.status, 200);
+  const savedLarkJson = (await saveLarkWebhook.json()) as {
+    webhook: {
+      team_id: string;
+      has_webhook: boolean;
+      masked_url: string;
+      platform: string;
+      has_secret: boolean;
+      signing_secret?: unknown;
+    };
+  };
+  assert.equal(savedLarkJson.webhook.platform, 'lark');
+  assert.equal(savedLarkJson.webhook.has_secret, true);
+  assert.equal(savedLarkJson.webhook.signing_secret, undefined);
+  assert.doesNotMatch(JSON.stringify(savedLarkJson), new RegExp(larkSecret));
+
+  // Updating events without re-sending secret MUST preserve existing signing_secret
+  const updateLarkEvents = await originalFetch(`${baseUrl}/api/admin/webhooks/chat_2`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer token-admin', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      enabled: true,
+      events: ['escalation', 'case_created', 'case_status_changed'],
+    }),
+  });
+  assert.equal(updateLarkEvents.status, 200);
+  const updatedLarkJson = (await updateLarkEvents.json()) as {
+    webhook: { has_secret: boolean; platform: string };
+  };
+  assert.equal(updatedLarkJson.webhook.has_secret, true);
+  assert.equal(updatedLarkJson.webhook.platform, 'lark');
+
+  const dispatchLarkCreated = await originalFetch(`${baseUrl}/api/webhooks/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-agent-2', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      eventType: 'case_created',
+      teamIds: ['chat_2'],
+      caseId: 'case_lark_1',
+      caseNo: 'CASE-LARK-001',
+      caseUrl: 'https://crm.example.com/cases/CASE-LARK-001',
+      issueSummary: 'ร้านค้าติดต่อเรื่องออเดอร์ตกหล่น',
+      slaDueAt: '2026-12-06',
+      actorName: 'CRM 2',
+      notePreview: 'รายละเอียดเคสใหม่เข้าทีม',
+      dedupKey: 'case_created:case_lark_1',
+    }),
+  });
+  assert.equal(dispatchLarkCreated.status, 200);
+  assert.deepEqual(await dispatchLarkCreated.json(), { ok: true, sent: 1 });
+  assert.equal(webhookReceived.length, 2);
+
+  const larkDelivery = webhookReceived[1];
+  assert.match(larkDelivery.url, /^https:\/\/open\.larksuite\.com\//);
+  assert.equal(larkDelivery.body.msg_type, 'interactive');
+  assert.equal(typeof larkDelivery.body.timestamp, 'string');
+  assert.equal(typeof larkDelivery.body.sign, 'string');
+  const expectedSig = computeLarkWebhookSign(larkSecret, String(larkDelivery.body.timestamp));
+  const independentHmac = crypto
+    .createHmac('sha256', `${String(larkDelivery.body.timestamp)}\n${larkSecret}`)
+    .digest('base64');
+  assert.equal(larkDelivery.body.sign, expectedSig.sign);
+  assert.equal(larkDelivery.body.sign, independentHmac);
+
+  const larkCard = larkDelivery.body.card as {
+    header?: { template?: string; title?: { content?: string } };
+    elements?: Array<{ tag?: string }>;
+  };
+  assert.equal(larkCard.header?.template, 'turquoise');
+  assert.match(String(larkCard.header?.title?.content ?? ''), /CASE-LARK-001/);
+  assert.ok(larkCard.elements?.some((el) => el.tag === 'action'));
+
+  // Simulate Lark HTTP-200 silent API error (e.g. Key Words Not Found / sign mismatch)
+  simulateLarkBodyError = true;
+  try {
+    const testErrRes = await originalFetch(`${baseUrl}/api/admin/webhooks/chat_2/test`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ teamName: 'Chat Team 2' }),
+    });
+    assert.equal(testErrRes.status, 500);
+    const testErrJson = (await testErrRes.json()) as {
+      ok: boolean;
+      error?: string;
+      webhook?: { last_status?: string; last_error?: string };
+    };
+    assert.equal(testErrJson.ok, false);
+    assert.match(String(testErrJson.error ?? ''), /19024/);
+    assert.equal(testErrJson.webhook?.last_status, 'error');
+    assert.match(String(testErrJson.webhook?.last_error ?? ''), /Key Words Not Found/);
+  } finally {
+    simulateLarkBodyError = false;
+  }
+
+  // Clear secret removes signing_secret cleanly
+  const clearSecretRes = await originalFetch(`${baseUrl}/api/admin/webhooks/chat_2`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer token-admin', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      clear_secret: true,
+      enabled: true,
+      events: ['case_status_changed'],
+    }),
+  });
+  assert.equal(clearSecretRes.status, 200);
+  const clearedJson = (await clearSecretRes.json()) as { webhook: { has_secret: boolean } };
+  assert.equal(clearedJson.webhook.has_secret, false);
 
   // 8. FAQ AI endpoint validates inputs and returns explicit 500 JSON (never 502/503/504 intercepted by proxy) when GEMINI_API_KEY is unset
   const origKey = process.env.GEMINI_API_KEY;

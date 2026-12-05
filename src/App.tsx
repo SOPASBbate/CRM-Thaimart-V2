@@ -26,6 +26,7 @@ import { NoteNotificationBell } from './components/NoteNotificationBell.tsx';
 import { SlaAlertModal } from './components/SlaAlertModal.tsx';
 import { ToastContainer, type ToastMessage } from './components/ToastContainer.tsx';
 import { playInternalNoteChime, unlockAudio } from './lib/bell.ts';
+import { resolveCaseLinkDisplay } from './lib/caseLink.ts';
 import { auth } from './lib/firebase.ts';
 import {
   acceptCaseEscalationDoc,
@@ -479,7 +480,7 @@ export default function App() {
         teamIds: targetTeams,
         caseId: item.id,
         caseNo: item.case_no.slice(0, 200),
-        caseUrl: item.case_url ?? '',
+        caseUrl: resolveCaseLinkDisplay(item.case_no, item.case_url).url ?? '',
         issueSummary: item.issue_summary.slice(0, 300),
         slaDueAt: toLocalDateInput(item.sla_due_at) || item.sla_due_at,
         actorName: item.assignee_name || currentUser.display_name,

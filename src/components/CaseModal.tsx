@@ -35,7 +35,12 @@ import {
   summarizeAttachments,
   uploadNoteAttachment,
 } from '../lib/attachments.ts';
-import { getSafeCaseUrl, resolveCaseLinkDisplay } from '../lib/caseLink.ts';
+import {
+  buildCaseUrlFromCaseNo,
+  DEFAULT_CASE_BASE_URL,
+  getSafeCaseUrl,
+  resolveCaseLinkDisplay,
+} from '../lib/caseLink.ts';
 import {
   createCaseDoc,
   createCaseEscalationDoc,
@@ -352,7 +357,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
     if (editingCase) {
       const legacyUrl = !editingCase.case_url ? getSafeCaseUrl(editingCase.case_no) : null;
       setCaseNo(editingCase.case_no);
-      setCaseUrl(editingCase.case_url ?? legacyUrl ?? '');
+      setCaseUrl(
+        editingCase.case_url?.trim() || legacyUrl || buildCaseUrlFromCaseNo(editingCase.case_no)
+      );
       setIssueSummary(editingCase.issue_summary);
       setDetails(editingCase.details);
       setCaseAttachments(editingCase.attachments ?? []);
@@ -1008,7 +1015,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
           currentUser,
           {
             case_no: caseNo,
-            case_url: caseUrl,
+            case_url: buildCaseUrlFromCaseNo(caseNo),
             issue_summary: issueSummary,
             details,
             status,
@@ -1052,7 +1059,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
           activeCase,
           {
             case_no: caseNo,
-            case_url: caseUrl,
+            case_url: caseUrl.trim() || buildCaseUrlFromCaseNo(caseNo),
             issue_summary: issueSummary,
             details,
             attachments: caseAttachments,
@@ -2213,7 +2220,11 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                           type="text"
                           required
                           value={caseNo}
-                          onChange={(e) => setCaseNo(e.target.value)}
+                          onChange={(e) => {
+                            const nextNo = e.target.value;
+                            setCaseNo(nextNo);
+                            setCaseUrl(buildCaseUrlFromCaseNo(nextNo));
+                          }}
                           placeholder="เช่น CASE-2026-001 หรือหมายเลขทิกเก็ต"
                           className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
                         />
@@ -2222,29 +2233,47 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                       <div>
                         <div className="flex items-center justify-between gap-2 mb-1.5">
                           <label htmlFor="case-url" className="block text-sm font-medium text-slate-700">
-                            ลิงก์เคส (URL) <span className="text-xs font-normal text-slate-400">(ไม่บังคับ)</span>
+                            ลิงก์เคส (URL){' '}
+                            <span className="text-xs font-normal text-slate-500">(เติมอัตโนมัติ)</span>
                           </label>
                           {getSafeCaseUrl(caseUrl) && (
                             <a
                               href={getSafeCaseUrl(caseUrl)!}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 hover:underline"
+                              className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 hover:underline shrink-0"
                             >
                               <ExternalLink className="w-3 h-3 shrink-0" />
                               <span>เปิดลิงก์เคส</span>
                             </a>
                           )}
                         </div>
-                        <input
-                          id="case-url"
-                          type="text"
-                          inputMode="url"
-                          value={caseUrl}
-                          onChange={(e) => setCaseUrl(e.target.value)}
-                          placeholder="https://... (ถ้ามี — หากกรอกจะกดเปิดจากเลขเคสได้)"
-                          className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                        />
+                        {caseUrl && !caseUrl.startsWith(DEFAULT_CASE_BASE_URL) ? (
+                          <input
+                            id="case-url"
+                            type="text"
+                            readOnly
+                            value={caseUrl}
+                            className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3.5 py-2 text-sm font-mono text-slate-700 focus:outline-none"
+                          />
+                        ) : (
+                          <div className="flex items-center rounded-lg border border-slate-300 bg-slate-50 overflow-hidden">
+                            <span
+                              title={DEFAULT_CASE_BASE_URL}
+                              className="bg-slate-100 border-r border-slate-200 px-2.5 py-2 text-xs font-mono text-slate-600 shrink-0 max-w-[60%] truncate select-all"
+                            >
+                              {DEFAULT_CASE_BASE_URL}
+                            </span>
+                            <input
+                              id="case-url"
+                              type="text"
+                              readOnly
+                              value={caseNo.trim()}
+                              placeholder="เลขเคส"
+                              className="w-full min-w-0 bg-transparent px-2.5 py-2 text-sm font-mono text-slate-900 focus:outline-none"
+                            />
+                          </div>
+                        )}
                       </div>
                     </div>
 

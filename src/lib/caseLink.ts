@@ -1,4 +1,5 @@
 export const MAX_CASE_LINK_LENGTH = 1000;
+export const DEFAULT_CASE_BASE_URL = 'https://cdp-thaimart.7ideasbpi.biz/cases/';
 
 /**
  * Validates that a case link string is a safe http/https URL within length limits.
@@ -24,6 +25,26 @@ export function normalizeCaseUrl(raw: string): string | null {
   return getSafeCaseUrl(raw);
 }
 
+/**
+ * Builds the fixed case link URL from a case number (`https://cdp-thaimart.7ideasbpi.biz/cases/<case_no>`).
+ * Preserves an already-valid full http/https URL if pasted directly into case_no.
+ */
+export function buildCaseUrlFromCaseNo(caseNo: string | undefined | null): string {
+  const trimmed = (caseNo ?? '').trim();
+  if (!trimmed || trimmed === '-') return '';
+  const asUrl = getSafeCaseUrl(trimmed);
+  if (asUrl) return asUrl;
+  const cleanSlug = trimmed.replace(/^\/+/, '');
+  if (!cleanSlug) return '';
+  const encoded = encodeURIComponent(cleanSlug);
+  const fullUrl = `${DEFAULT_CASE_BASE_URL}${encoded}`;
+  if (fullUrl.length <= MAX_CASE_LINK_LENGTH) {
+    return fullUrl;
+  }
+  const available = Math.max(0, MAX_CASE_LINK_LENGTH - DEFAULT_CASE_BASE_URL.length);
+  return `${DEFAULT_CASE_BASE_URL}${encoded.slice(0, available)}`;
+}
+
 export interface CaseLinkDisplay {
   label: string;
   url: string | null;
@@ -31,7 +52,7 @@ export interface CaseLinkDisplay {
 
 /**
  * Resolves the display label (case_no) and destination URL (case_url).
- * Supports legacy records where the URL was stored directly inside case_no.
+ * Automatically falls back to the fixed CDP case URL using case_no when no explicit case_url is stored.
  */
 export function resolveCaseLinkDisplay(
   caseNo: string | undefined | null,
@@ -55,9 +76,15 @@ export function resolveCaseLinkDisplay(
     };
   }
 
+  if (trimmedNo && trimmedNo !== '-') {
+    return {
+      label: trimmedNo,
+      url: buildCaseUrlFromCaseNo(trimmedNo) || null,
+    };
+  }
+
   return {
     label: trimmedNo || '-',
     url: null,
   };
 }
-

@@ -65,7 +65,12 @@ import {
   resolveMentionTargetsFromText,
   splitNoteContentWithMentions,
 } from './src/lib/mentions.ts';
-import { getSafeCaseUrl, resolveCaseLinkDisplay } from './src/lib/caseLink.ts';
+import {
+  buildCaseUrlFromCaseNo,
+  DEFAULT_CASE_BASE_URL,
+  getSafeCaseUrl,
+  resolveCaseLinkDisplay,
+} from './src/lib/caseLink.ts';
 import type { CaseItem, Team, UserPublic } from './src/types.ts';
 
 function makeLocalMs(year: number, month: number, day: number, hour = 10, min = 0): number {
@@ -201,7 +206,17 @@ assert.ok(segments.some((s) => s.team?.id === 'line_oa'));
 assert.ok(segments.some((s) => s.user?.uid === 'uid_2'));
 assert.equal(removeMentionTokensFromText('รบกวน @Line OA ช่วยดู', ['@Line OA']).trim(), 'รบกวน ช่วยดู');
 
-// Verify Case URL safety
+// Verify Case URL safety & automatic fixed-prefix link generation
+assert.equal(DEFAULT_CASE_BASE_URL, 'https://cdp-thaimart.7ideasbpi.biz/cases/');
+assert.equal(
+  buildCaseUrlFromCaseNo('CASE-100'),
+  'https://cdp-thaimart.7ideasbpi.biz/cases/CASE-100'
+);
+assert.equal(
+  buildCaseUrlFromCaseNo('https://cdp-thaimart.7ideasbpi.biz/cases/999'),
+  'https://cdp-thaimart.7ideasbpi.biz/cases/999'
+);
+assert.equal(buildCaseUrlFromCaseNo('   '), '');
 assert.equal(getSafeCaseUrl('https://crm.example.com/case/123'), 'https://crm.example.com/case/123');
 assert.equal(getSafeCaseUrl('javascript:alert(1)'), null);
 assert.equal(getSafeCaseUrl('data:text/html,<h1>x</h1>'), null);
@@ -211,10 +226,14 @@ assert.deepEqual(resolveCaseLinkDisplay('CASE-99', 'https://crm.example.com/case
 });
 assert.deepEqual(resolveCaseLinkDisplay('CASE-100', ''), {
   label: 'CASE-100',
-  url: null,
+  url: 'https://cdp-thaimart.7ideasbpi.biz/cases/CASE-100',
 });
 assert.deepEqual(resolveCaseLinkDisplay('CASE-101', undefined), {
   label: 'CASE-101',
+  url: 'https://cdp-thaimart.7ideasbpi.biz/cases/CASE-101',
+});
+assert.deepEqual(resolveCaseLinkDisplay('', undefined), {
+  label: '-',
   url: null,
 });
 

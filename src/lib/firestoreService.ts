@@ -36,7 +36,12 @@ import {
   MAX_NOTE_ATTACHMENTS,
   summarizeAttachments,
 } from './attachments.ts';
-import { getSafeCaseUrl, MAX_CASE_LINK_LENGTH, normalizeCaseUrl } from './caseLink.ts';
+import {
+  buildCaseUrlFromCaseNo,
+  MAX_CASE_LINK_LENGTH,
+  normalizeCaseUrl,
+  resolveCaseLinkDisplay,
+} from './caseLink.ts';
 import { computeAlertStage, computeLiveSlaState, needsUserAck, toLocalDateInput } from './sla.ts';
 import { dispatchTeamWebhook } from './webhookService.ts';
 import type {
@@ -1358,9 +1363,10 @@ export async function createCaseDoc(
     throw new Error('กรุณากรอกเลขเคส, รายละเอียดปัญหา และวันครบกำหนด SLA ให้ครบถ้วน');
   }
 
+  const effectiveRawUrl = rawCaseUrl || buildCaseUrlFromCaseNo(caseNo);
   let caseUrl = '';
-  if (rawCaseUrl) {
-    const normalizedUrl = normalizeCaseUrl(rawCaseUrl);
+  if (effectiveRawUrl) {
+    const normalizedUrl = normalizeCaseUrl(effectiveRawUrl);
     if (!normalizedUrl) {
       throw new Error('กรุณาระบุลิงก์เคส (URL) ที่ถูกต้อง โดยขึ้นต้นด้วย https:// หรือ http:// (ไม่เกิน 1,000 ตัวอักษร)');
     }
@@ -1476,6 +1482,21 @@ export async function createCaseDoc(
   await batch
     .commit()
     .catch((err) => handleFirestoreError(err, OperationType.CREATE, `cases/${newRef.id}`));
+
+  const resolvedCaseUrl = resolveCaseLinkDisplay(caseNo, caseUrl).url ?? '';
+  void dispatchTeamWebhook({
+    eventType: 'case_created',
+    teamIds: [effectiveTeamId],
+    caseId: newRef.id,
+    caseNo: caseNo.slice(0, 200),
+    caseUrl: resolvedCaseUrl,
+    issueSummary,
+    slaDueAt: safeSlaDueAt,
+    actorName: safeAssigneeName,
+    notePreview: details.slice(0, 400),
+    extraInfo: `${safeAssigneeName} เปิดเคสใหม่ ${caseNo} (${formatCaseStatusThai(input.status)})`,
+    dedupKey: `case_created:${newRef.id}`,
+  });
 }
 
 export async function updateCaseDoc(
@@ -1546,9 +1567,10 @@ export async function updateCaseDoc(
       });
     }
 
-    const rawCaseUrl = (input.case_url ?? editingCase.case_url ?? '')
-      .trim()
-      .slice(0, MAX_CASE_LINK_LENGTH);
+    const rawCaseUrl = (
+      (input.case_url !== undefined ? input.case_url.trim() : (editingCase.case_url ?? '').trim()) ||
+      buildCaseUrlFromCaseNo(caseNo)
+    ).slice(0, MAX_CASE_LINK_LENGTH);
     const prevCaseUrl = (editingCase.case_url ?? '').trim();
     if (rawCaseUrl) {
       const normalizedUrl = normalizeCaseUrl(rawCaseUrl);
@@ -1736,6 +1758,39 @@ export async function updateCaseDoc(
   await batch
     .commit()
     .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `cases/${editingCase.id}`));
+
+  if (statusChanged) {
+    const targetTeamId = (input.team_id || editingCase.team_id || '').trim();
+    const resolvedCaseNo = ((payload.case_no as string | undefined) ?? editingCase.case_no)
+      .trim()
+      .slice(0, 200);
+    const resolvedCaseUrl =
+      resolveCaseLinkDisplay(
+        resolvedCaseNo,
+        (payload.case_url as string | undefined) ?? editingCase.case_url
+      ).url ?? '';
+    const resolvedSummary = ((payload.issue_summary as string | undefined) ?? editingCase.issue_summary)
+      .trim()
+      .slice(0, 300);
+    const oldStatusLabel = formatCaseStatusThai(editingCase.status);
+    const newStatusLabel = formatCaseStatusThai(nextStatus);
+    const actorDisplay = authUser.display_name.trim().slice(0, 120) || 'ผู้ใช้งาน';
+
+    if (targetTeamId && VALID_ID_RE.test(targetTeamId)) {
+      void dispatchTeamWebhook({
+        eventType: 'case_status_changed',
+        teamIds: [targetTeamId],
+        caseId: editingCase.id,
+        caseNo: resolvedCaseNo || editingCase.id,
+        caseUrl: resolvedCaseUrl,
+        issueSummary: resolvedSummary,
+        slaDueAt: nextSlaNorm.slice(0, 64),
+        actorName: actorDisplay,
+        extraInfo: `${actorDisplay} เปลี่ยนสถานะเคส ${resolvedCaseNo} จาก "${oldStatusLabel}" เป็น "${newStatusLabel}"`,
+        dedupKey: `status:${editingCase.id}:${nextStatus}:${Date.now()}`,
+      });
+    }
+  }
 }
 
 export async function deleteCaseDoc(caseId: string): Promise<void> {
@@ -2673,12 +2728,19 @@ export async function createInternalNoteDoc(
     .catch((err) => handleFirestoreError(err, OperationType.WRITE, `cases/${caseItem.id}/internal_notes`));
 
   // Step 2: Dispatch team webhook notifications best-effort (non-blocking)
-  if (activeTeamIds.length > 0 || activeMentionUids.length > 0) {
+  {
     const resolvedCaseUrlForWebhook =
-      getSafeCaseUrl(caseItem.case_url) ?? getSafeCaseUrl(caseItem.case_no) ?? '';
+      resolveCaseLinkDisplay(caseItem.case_no, caseItem.case_url).url ?? '';
     const webhookNotePreview = (
       content || (attachments.length > 0 ? `แนบไฟล์ ${attachments.length} รายการ` : '')
     ).slice(0, 400);
+    const resolvedCaseNoForWebhook = caseItem.case_no.trim().slice(0, 200) || caseItem.id;
+    const resolvedSummaryForWebhook = caseItem.issue_summary.trim().slice(0, 300);
+    const resolvedSlaForWebhook = (
+      input.adjustSla ? nextSla : toLocalDateInput(caseItem.sla_due_at) || caseItem.sla_due_at
+    ).slice(0, 64);
+    const ownerTeamId = String(freshCaseData?.team_id ?? caseItem.team_id ?? '').trim();
+
     void (async () => {
       const targetTeamSet = new Set<string>(activeTeamIds);
       if (activeMentionUids.length > 0) {
@@ -2697,13 +2759,30 @@ export async function createInternalNoteDoc(
           eventType: 'mention',
           teamIds: Array.from(targetTeamSet),
           caseId: caseItem.id,
-          caseNo: caseItem.case_no.trim().slice(0, 200) || caseItem.id,
+          caseNo: resolvedCaseNoForWebhook,
           caseUrl: resolvedCaseUrlForWebhook,
-          issueSummary: caseItem.issue_summary.trim().slice(0, 300),
-          slaDueAt: (input.adjustSla ? nextSla : toLocalDateInput(caseItem.sla_due_at) || caseItem.sla_due_at).slice(0, 64),
+          issueSummary: resolvedSummaryForWebhook,
+          slaDueAt: resolvedSlaForWebhook,
           actorName: safeAuthorName,
           notePreview: webhookNotePreview,
           dedupKey: `mention:${noteRef.id}`,
+        });
+      }
+      if (ownerTeamId && VALID_ID_RE.test(ownerTeamId) && !targetTeamSet.has(ownerTeamId)) {
+        await dispatchTeamWebhook({
+          eventType: 'note_added',
+          teamIds: [ownerTeamId],
+          caseId: caseItem.id,
+          caseNo: resolvedCaseNoForWebhook,
+          caseUrl: resolvedCaseUrlForWebhook,
+          issueSummary: resolvedSummaryForWebhook,
+          slaDueAt: resolvedSlaForWebhook,
+          actorName: safeAuthorName,
+          notePreview: webhookNotePreview,
+          extraInfo: input.adjustSla
+            ? `${safeAuthorName} บันทึก Internal Note พร้อมปรับ SLA เป็น ${nextSla} ในเคส ${resolvedCaseNoForWebhook}`
+            : `${safeAuthorName} บันทึก Internal Note ใหม่ในเคส ${resolvedCaseNoForWebhook}`,
+          dedupKey: `note_added:${noteRef.id}`,
         });
       }
     })();
@@ -2712,7 +2791,7 @@ export async function createInternalNoteDoc(
   // Step 3: Fan out bell notifications in safe chunks of 4 recipients per batch
   if (recipientUids.length > 0) {
     const safeCaseNo = caseItem.case_no.trim().slice(0, MAX_CASE_LINK_LENGTH) || caseItem.id;
-    const resolvedCaseUrl = getSafeCaseUrl(caseItem.case_url) ?? getSafeCaseUrl(caseItem.case_no);
+    const resolvedCaseUrl = resolveCaseLinkDisplay(caseItem.case_no, caseItem.case_url).url;
     const safeIssueSummary = caseItem.issue_summary.trim().slice(0, 300) || safeCaseNo.slice(0, 300);
     const notePreview = (
       content || (attachments.length > 0 ? `แนบไฟล์ ${attachments.length} รายการ` : '')
@@ -2997,7 +3076,7 @@ export async function updateInternalNoteDoc(
   const validNewlyMentionedTeamIds = newlyMentionedTeamResolution?.validTeamIds ?? [];
   if (validNewlyMentionedTeamIds.length > 0 || newlyMentioned.length > 0) {
     const resolvedCaseUrlForWebhook =
-      getSafeCaseUrl(caseItem.case_url) ?? getSafeCaseUrl(caseItem.case_no) ?? '';
+      resolveCaseLinkDisplay(caseItem.case_no, caseItem.case_url).url ?? '';
     const webhookNotePreview = (
       content || (nextAttachments.length > 0 ? `แนบไฟล์ ${nextAttachments.length} รายการ` : '')
     ).slice(0, 400);
@@ -3034,7 +3113,7 @@ export async function updateInternalNoteDoc(
   let notificationWarning: InternalNoteNotificationError | null = null;
   if (allEditMentionTargets.length > 0) {
     const safeCaseNo = caseItem.case_no.trim().slice(0, MAX_CASE_LINK_LENGTH) || caseItem.id;
-    const resolvedCaseUrl = getSafeCaseUrl(caseItem.case_url) ?? getSafeCaseUrl(caseItem.case_no);
+    const resolvedCaseUrl = resolveCaseLinkDisplay(caseItem.case_no, caseItem.case_url).url;
     const safeIssueSummary = caseItem.issue_summary.trim().slice(0, 300) || safeCaseNo.slice(0, 300);
     const notePreview = (
       content || (nextAttachments.length > 0 ? `แนบไฟล์ ${nextAttachments.length} รายการ` : '')
@@ -3327,7 +3406,7 @@ export async function createCaseEscalationDoc(
   const cleanNote = note.trim().slice(0, 500);
   const slaDue = (toLocalDateInput(caseItem.sla_due_at) || caseItem.sla_due_at).slice(0, 64);
 
-  const resolvedCaseUrl = getSafeCaseUrl(caseItem.case_url) ?? getSafeCaseUrl(caseItem.case_no);
+  const resolvedCaseUrl = resolveCaseLinkDisplay(caseItem.case_no, caseItem.case_url).url;
 
   const batch = writeBatch(db);
   batch.set(escRef, {
@@ -3460,6 +3539,20 @@ export async function acceptCaseEscalationDoc(esc: CaseEscalation): Promise<void
   await batch
     .commit()
     .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `case_escalations/${esc.id}`));
+
+  const resolvedCaseUrl = resolveCaseLinkDisplay(esc.case_no, esc.case_url).url ?? '';
+  void dispatchTeamWebhook({
+    eventType: 'escalation_outcome',
+    teamIds: [esc.from_team_id],
+    caseId: esc.case_id,
+    caseNo: esc.case_no.slice(0, 200),
+    caseUrl: resolvedCaseUrl,
+    issueSummary: esc.issue_summary.slice(0, 300),
+    slaDueAt: esc.sla_due_at.slice(0, 64),
+    actorName: esc.to_user_name.slice(0, 120),
+    extraInfo: `${esc.to_user_name} (${esc.to_team_name}) ตอบรับเคส ${esc.case_no} จากทีม ${esc.from_team_name} เรียบร้อยแล้ว`,
+    dedupKey: `esc_outcome:accepted:${esc.id}`,
+  });
 }
 
 export async function rejectCaseEscalationDoc(
@@ -3514,6 +3607,21 @@ export async function rejectCaseEscalationDoc(
   await batch
     .commit()
     .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `case_escalations/${esc.id}`));
+
+  const resolvedCaseUrl = resolveCaseLinkDisplay(esc.case_no, esc.case_url).url ?? '';
+  void dispatchTeamWebhook({
+    eventType: 'escalation_outcome',
+    teamIds: [esc.from_team_id],
+    caseId: esc.case_id,
+    caseNo: esc.case_no.slice(0, 200),
+    caseUrl: resolvedCaseUrl,
+    issueSummary: esc.issue_summary.slice(0, 300),
+    slaDueAt: esc.sla_due_at.slice(0, 64),
+    actorName: esc.to_user_name.slice(0, 120),
+    notePreview: cleanReason,
+    extraInfo: `${esc.to_user_name} (${esc.to_team_name}) ปฏิเสธ/ส่งคืนเคส ${esc.case_no} กลับมายังทีม ${esc.from_team_name}`,
+    dedupKey: `esc_outcome:rejected:${esc.id}`,
+  });
 }
 
 export async function acknowledgeRejectedEscalationDoc(esc: CaseEscalation): Promise<void> {

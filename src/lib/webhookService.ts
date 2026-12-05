@@ -1,5 +1,5 @@
 import { auth } from './firebase.ts';
-import type { TeamWebhookConfig, WebhookEventType } from '../types.ts';
+import type { TeamWebhookConfig, WebhookEventType, WebhookPlatform } from '../types.ts';
 
 export const DEFAULT_WEBHOOK_EVENTS: WebhookEventType[] = [
   'escalation',
@@ -8,11 +8,35 @@ export const DEFAULT_WEBHOOK_EVENTS: WebhookEventType[] = [
   'sla_overdue',
 ];
 
+export const ADDITIONAL_WEBHOOK_EVENTS: WebhookEventType[] = [
+  'case_created',
+  'escalation_outcome',
+  'note_added',
+  'case_status_changed',
+];
+
+export const ALL_WEBHOOK_EVENTS: WebhookEventType[] = [
+  ...DEFAULT_WEBHOOK_EVENTS,
+  ...ADDITIONAL_WEBHOOK_EVENTS,
+];
+
 export const WEBHOOK_EVENT_LABELS: Record<WebhookEventType, string> = {
   escalation: 'ส่งต่อเคส (Escalate)',
   mention: 'แท็ก @Mention ใน Internal Note',
   sla_due: 'เคสถึงกำหนด SLA วันนี้',
   sla_overdue: 'เคสเกินกำหนด SLA',
+  case_created: 'เปิดเคสใหม่เข้าทีม',
+  escalation_outcome: 'ตอบรับ / ปฏิเสธเคส Escalate',
+  note_added: 'บันทึก Internal Note ใหม่',
+  case_status_changed: 'เปลี่ยนสถานะเคส / ปิดเคส',
+};
+
+export const WEBHOOK_PLATFORM_LABELS: Record<WebhookPlatform, string> = {
+  lark: 'Lark / Feishu',
+  discord: 'Discord',
+  slack: 'Slack',
+  google_chat: 'Google Chat',
+  custom: 'Custom HTTPS',
 };
 
 async function getAuthHeaders(includeJson = false): Promise<Record<string, string>> {
@@ -63,7 +87,13 @@ export async function fetchAdminTeamWebhooks(): Promise<TeamWebhookConfig[]> {
 
 export async function saveAdminTeamWebhook(
   teamId: string,
-  payload: { webhook_url?: string; enabled: boolean; events: WebhookEventType[] }
+  payload: {
+    webhook_url?: string;
+    signing_secret?: string;
+    clear_secret?: boolean;
+    enabled: boolean;
+    events: WebhookEventType[];
+  }
 ): Promise<TeamWebhookConfig> {
   const headers = await getAuthHeaders(true);
   const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}`, {

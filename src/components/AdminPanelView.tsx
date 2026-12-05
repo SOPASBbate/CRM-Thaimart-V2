@@ -25,8 +25,11 @@ import {
 } from '../lib/firestoreService.ts';
 import { formatThaiDateTime, getRoleLabel } from '../lib/sla.ts';
 import {
+  ADDITIONAL_WEBHOOK_EVENTS,
+  ALL_WEBHOOK_EVENTS,
   DEFAULT_WEBHOOK_EVENTS,
   WEBHOOK_EVENT_LABELS,
+  WEBHOOK_PLATFORM_LABELS,
   deleteAdminTeamWebhook,
   fetchAdminTeamWebhooks,
   saveAdminTeamWebhook,
@@ -90,6 +93,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [loadingWebhooks, setLoadingWebhooks] = useState(false);
   const [editingWebhookTeamId, setEditingWebhookTeamId] = useState<string | null>(null);
   const [whUrlInput, setWhUrlInput] = useState('');
+  const [whSecretInput, setWhSecretInput] = useState('');
+  const [whShowSecret, setWhShowSecret] = useState(false);
+  const [whClearSecret, setWhClearSecret] = useState(false);
   const [whEnabled, setWhEnabled] = useState(true);
   const [whEvents, setWhEvents] = useState<WebhookEventType[]>([...DEFAULT_WEBHOOK_EVENTS]);
   const [whBusyTeamId, setWhBusyTeamId] = useState<string | null>(null);
@@ -260,6 +266,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     const existing = webhooks.find((w) => w.team_id === team.id);
     setEditingWebhookTeamId(team.id);
     setWhUrlInput('');
+    setWhSecretInput('');
+    setWhShowSecret(false);
+    setWhClearSecret(false);
     setWhEnabled(existing ? existing.enabled : true);
     setWhEvents(
       existing && existing.events.length > 0 ? [...existing.events] : [...DEFAULT_WEBHOOK_EVENTS]
@@ -281,6 +290,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
     const existing = webhooks.find((w) => w.team_id === team.id);
     const trimmedUrl = whUrlInput.trim();
+    const trimmedSecret = whSecretInput.trim();
     if (!existing?.has_webhook && !trimmedUrl) {
       setError('กรุณาระบุ Webhook URL (HTTPS)');
       return;
@@ -294,6 +304,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     try {
       const saved = await saveAdminTeamWebhook(team.id, {
         ...(trimmedUrl ? { webhook_url: trimmedUrl } : {}),
+        ...(whClearSecret ? { clear_secret: true } : trimmedSecret ? { signing_secret: trimmedSecret } : {}),
         enabled: whEnabled,
         events: whEvents,
       });
@@ -303,6 +314,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       });
       setEditingWebhookTeamId(null);
       setWhUrlInput('');
+      setWhSecretInput('');
+      setWhClearSecret(false);
       setSuccessMsg(`บันทึกการตั้งค่า Webhook สำหรับทีม "${team.name}" เรียบร้อยแล้ว`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ไม่สามารถบันทึกการตั้งค่า Webhook ได้');
@@ -851,17 +864,14 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       {/* WEBHOOKS TAB */}
       {tab === 'webhooks' && (
         <div className="space-y-5">
-          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                <Webhook className="w-4 h-4 text-blue-700" />
-                <span>ส่งแจ้งเตือนเข้าห้องแชทของทีม (Webhook Integration)</span>
-              </h2>
-              <p className="text-xs text-slate-500">
-                รองรับ Discord, Slack, Google Chat หรือ Webhook URL (HTTPS) เช่น n8n / LINE Messaging Proxy
-                โดยระบบจะจัดรูปแบบข้อความให้เหมาะสมกับปลายทางอัตโนมัติ และเก็บรักษา Webhook URL อย่างปลอดภัยบนเซิร์ฟเวอร์
-              </p>
-            </div>
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2">
+            <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+              <Webhook className="w-4 h-4 text-blue-700" />
+              <span>ส่งแจ้งเตือนเข้าห้องแชทของทีม (Lark / Webhook Integration)</span>
+            </h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              รองรับ <span className="font-semibold text-slate-800">Lark / Feishu Custom Bot</span> (แสดงผลเป็น Interactive Card พร้อมสีแยกตามเหตุการณ์และรองรับ Signing Secret) รวมถึง Discord, Slack, Google Chat หรือ Custom HTTPS Webhook โดยเก็บ URL และ Secret ไว้บนเซิร์ฟเวอร์อย่างปลอดภัย
+            </p>
           </div>
 
           {loadingWebhooks ? (
@@ -875,6 +885,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 const isEditing = editingWebhookTeamId === t.id;
                 const isBusy = whBusyTeamId === t.id;
                 const memberCount = staffList.filter((s) => s.team_id === t.id).length;
+                const isLarkUrlTyped =
+                  whUrlInput.includes('larksuite.com') || whUrlInput.includes('feishu.cn');
+                const showLarkHints = isLarkUrlTyped || (!whUrlInput.trim() && cfg?.platform === 'lark');
 
                 return (
                   <div
@@ -883,19 +896,32 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   >
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                       <div className="space-y-1.5 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-semibold text-slate-900">{t.name}</span>
                           <span className="text-xs text-slate-400">({memberCount} คน)</span>
                           {cfg?.has_webhook ? (
-                            <span
-                              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ${
-                                cfg.enabled
-                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                  : 'bg-slate-100 text-slate-600 border border-slate-200'
-                              }`}
-                            >
-                              {cfg.enabled ? 'เปิดใช้งาน' : 'ปิดชั่วคราว'}
-                            </span>
+                            <>
+                              <span
+                                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ${
+                                  cfg.enabled
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-slate-100 text-slate-600 border border-slate-200'
+                                }`}
+                              >
+                                {cfg.enabled ? 'เปิดใช้งาน' : 'ปิดชั่วคราว'}
+                              </span>
+                              {cfg.platform && (
+                                <span className="inline-flex items-center rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700">
+                                  {WEBHOOK_PLATFORM_LABELS[cfg.platform] || cfg.platform}
+                                </span>
+                              )}
+                              {cfg.has_secret && (
+                                <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800">
+                                  <Lock className="w-3 h-3" />
+                                  <span>Signing Secret</span>
+                                </span>
+                              )}
+                            </>
                           ) : (
                             <span className="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium bg-slate-100 text-slate-500 border border-slate-200">
                               ยังไม่ได้เชื่อมต่อ
@@ -998,31 +1024,127 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                             placeholder={
                               cfg?.has_webhook
                                 ? 'เว้นว่างไว้หากใช้ URL เดิมที่บันทึกไว้ หรือวาง URL ใหม่เพื่อเปลี่ยน'
-                                : 'https://discord.com/api/webhooks/... หรือ Slack / Google Chat / n8n'
+                                : 'https://open.larksuite.com/open-apis/bot/v2/hook/... หรือ Discord / Slack / Google Chat'
                             }
                             className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 font-mono focus:border-blue-600 focus:outline-none"
                           />
+                          {showLarkHints && (
+                            <p className="text-[11px] text-blue-700 mt-1">
+                              ตรวจพบ Lark / Feishu: ระบบจะส่งเป็นการ์ดแจ้งเตือน Interactive Card อัตโนมัติ (หากเปิด Custom Keywords ใน Lark แนะนำให้ตั้งคำว่า &quot;เคส&quot; หรือเปิดใช้ Signature Verification ด้านล่าง)
+                            </p>
+                          )}
                         </div>
 
-                        <div className="space-y-2">
-                          <div className="text-xs font-medium text-slate-700">
-                            เหตุการณ์ที่ต้องการส่งแจ้งเตือนเข้าห้องแชท
-                          </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            {(Object.keys(WEBHOOK_EVENT_LABELS) as WebhookEventType[]).map((ev) => (
-                              <label
-                                key={ev}
-                                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 cursor-pointer hover:bg-slate-100"
-                              >
+                        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                              <KeyRound className="w-3.5 h-3.5 text-slate-500" />
+                              <span>Signing Secret สำหรับ Lark Bot (ไม่บังคับ)</span>
+                            </label>
+                            {cfg?.has_secret && (
+                              <label className="inline-flex items-center gap-1.5 text-xs text-red-700 cursor-pointer">
                                 <input
                                   type="checkbox"
-                                  checked={whEvents.includes(ev)}
-                                  onChange={() => toggleWebhookEvent(ev)}
-                                  className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                                  checked={whClearSecret}
+                                  onChange={(e) => {
+                                    setWhClearSecret(e.target.checked);
+                                    if (e.target.checked) setWhSecretInput('');
+                                  }}
+                                  className="rounded border-slate-300 text-red-600 focus:ring-red-500"
                                 />
-                                <span>{WEBHOOK_EVENT_LABELS[ev]}</span>
+                                <span>ล้าง Secret เดิมออก</span>
                               </label>
-                            ))}
+                            )}
+                          </div>
+                          <div className="relative">
+                            <input
+                              type={whShowSecret ? 'text' : 'password'}
+                              value={whSecretInput}
+                              disabled={whClearSecret}
+                              onChange={(e) => setWhSecretInput(e.target.value)}
+                              placeholder={
+                                cfg?.has_secret
+                                  ? 'บันทึก Secret ไว้แล้ว — เว้นว่างเพื่อใช้ค่าเดิม หรือกรอกใหม่เพื่อเปลี่ยน'
+                                  : 'คัดลอก Secret จาก Lark Group Bot → Security Settings → Signature Verification'
+                              }
+                              className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 py-2 text-xs text-slate-900 font-mono focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setWhShowSecret((v) => !v)}
+                              aria-label={whShowSecret ? 'ซ่อน Secret' : 'แสดง Secret'}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                            >
+                              {whShowSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-xs font-medium text-slate-700">
+                              เหตุการณ์ที่ต้องการส่งแจ้งเตือนเข้าห้องแชท
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setWhEvents([...DEFAULT_WEBHOOK_EVENTS])}
+                                className="rounded border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 cursor-pointer"
+                              >
+                                ค่าเริ่มต้น (4 รายการ)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setWhEvents([...ALL_WEBHOOK_EVENTS])}
+                                className="rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 px-2.5 py-1 text-[11px] font-medium text-blue-800 cursor-pointer"
+                              >
+                                เลือกทั้งหมด ({ALL_WEBHOOK_EVENTS.length})
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="space-y-2">
+                            <div className="text-[11px] font-medium text-slate-500">
+                              เหตุการณ์หลัก (Escalate / @Mention / SLA)
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              {DEFAULT_WEBHOOK_EVENTS.map((ev) => (
+                                <label
+                                  key={ev}
+                                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 cursor-pointer hover:bg-slate-100"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={whEvents.includes(ev)}
+                                    onChange={() => toggleWebhookEvent(ev)}
+                                    className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                                  />
+                                  <span>{WEBHOOK_EVENT_LABELS[ev]}</span>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="space-y-2">
+                            <div className="text-[11px] font-medium text-slate-500">
+                              เหตุการณ์เพิ่มเติมอื่นๆ (เปิดเคสใหม่ / ตอบรับ Escalate / Note / เปลี่ยนสถานะ)
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              {ADDITIONAL_WEBHOOK_EVENTS.map((ev) => (
+                                <label
+                                  key={ev}
+                                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 cursor-pointer hover:bg-slate-50"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={whEvents.includes(ev)}
+                                    onChange={() => toggleWebhookEvent(ev)}
+                                    className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                                  />
+                                  <span>{WEBHOOK_EVENT_LABELS[ev]}</span>
+                                </label>
+                              ))}
+                            </div>
                           </div>
                         </div>
 

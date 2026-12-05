@@ -303,12 +303,24 @@ export interface DashboardSummary {
   server_time: string;
 }
 
-export type WebhookEventType = 'escalation' | 'mention' | 'sla_due' | 'sla_overdue';
+export type WebhookPlatform = 'lark' | 'discord' | 'slack' | 'google_chat' | 'custom';
+
+export type WebhookEventType =
+  | 'escalation'
+  | 'mention'
+  | 'sla_due'
+  | 'sla_overdue'
+  | 'case_created'
+  | 'escalation_outcome'
+  | 'note_added'
+  | 'case_status_changed';
 
 export interface TeamWebhookConfig {
   team_id: string;
   has_webhook: boolean;
   masked_url: string;
+  platform?: WebhookPlatform;
+  has_secret?: boolean;
   enabled: boolean;
   events: WebhookEventType[];
   last_status: 'success' | 'error' | null;

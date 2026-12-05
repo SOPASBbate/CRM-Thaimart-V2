@@ -142,6 +142,7 @@ interface VerifiedStaffUser extends VerifiedFirebaseToken {
 interface TeamWebhookRow {
   team_id: string;
   webhook_url: string;
+  signing_secret: string;
   enabled: number;
   events_json: string;
   last_status: string | null;
@@ -151,12 +152,27 @@ interface TeamWebhookRow {
   updated_at: string;
 }
 
-type WebhookEventType = 'escalation' | 'mention' | 'sla_due' | 'sla_overdue';
+type WebhookPlatform = 'lark' | 'discord' | 'slack' | 'google_chat' | 'custom';
+
+type WebhookEventType =
+  | 'escalation'
+  | 'mention'
+  | 'sla_due'
+  | 'sla_overdue'
+  | 'case_created'
+  | 'escalation_outcome'
+  | 'note_added'
+  | 'case_status_changed';
+
 const ALLOWED_WEBHOOK_EVENTS = new Set<WebhookEventType>([
   'escalation',
   'mention',
   'sla_due',
   'sla_overdue',
+  'case_created',
+  'escalation_outcome',
+  'note_added',
+  'case_status_changed',
 ]);
 const DEDUP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -417,11 +433,62 @@ function parseWebhookEvents(rawJson: string): WebhookEventType[] {
   }
 }
 
+function detectWebhookPlatform(parsedUrl: URL): WebhookPlatform {
+  const host = parsedUrl.hostname.toLowerCase();
+  if (
+    host === 'open.larksuite.com' ||
+    host.endsWith('.larksuite.com') ||
+    host === 'open.feishu.cn' ||
+    host.endsWith('.feishu.cn')
+  ) {
+    return 'lark';
+  }
+  if (
+    host === 'discord.com' ||
+    host.endsWith('.discord.com') ||
+    host === 'discordapp.com' ||
+    host.endsWith('.discordapp.com')
+  ) {
+    return 'discord';
+  }
+  if (host === 'hooks.slack.com') {
+    return 'slack';
+  }
+  if (host === 'chat.googleapis.com') {
+    return 'google_chat';
+  }
+  return 'custom';
+}
+
+function detectWebhookPlatformFromUrl(rawUrl: string): WebhookPlatform {
+  if (!rawUrl) return 'custom';
+  try {
+    return detectWebhookPlatform(new URL(rawUrl));
+  } catch {
+    return 'custom';
+  }
+}
+
+export function computeLarkWebhookSign(
+  secret: string,
+  timestampSec = Math.floor(Date.now() / 1000).toString()
+): { timestamp: string; sign: string } {
+  const stringToSign = `${timestampSec}\n${secret}`;
+  const sign = crypto.createHmac('sha256', stringToSign).digest('base64');
+  return { timestamp: timestampSec, sign };
+}
+
+function escapeLarkMd(text: string): string {
+  return text.replace(/[<>]/g, (ch) => (ch === '<' ? '‹' : '›'));
+}
+
 function serializeTeamWebhookRow(row: TeamWebhookRow) {
   return {
     team_id: row.team_id,
     has_webhook: Boolean(row.webhook_url),
     masked_url: row.webhook_url ? maskWebhookUrl(row.webhook_url) : '',
+    platform: detectWebhookPlatformFromUrl(row.webhook_url),
+    has_secret: Boolean(row.signing_secret),
     enabled: Boolean(row.enabled),
     events: parseWebhookEvents(row.events_json),
     last_status: row.last_status === 'success' || row.last_status === 'error' ? row.last_status : null,
@@ -441,23 +508,43 @@ function formatWebhookEventTitle(eventType: WebhookEventType): string {
       return 'เคสถึงกำหนด SLA วันนี้';
     case 'sla_overdue':
       return 'เคสเกินกำหนด SLA';
+    case 'case_created':
+      return 'เปิดเคสใหม่เข้าทีม';
+    case 'escalation_outcome':
+      return 'อัปเดตผลการส่งต่อเคส';
+    case 'note_added':
+      return 'บันทึก Internal Note ใหม่';
+    case 'case_status_changed':
+      return 'เปลี่ยนสถานะเคส';
   }
 }
 
-function getWebhookEventColor(eventType: WebhookEventType): { hex: string; int: number } {
+function getWebhookEventColor(eventType: WebhookEventType): {
+  hex: string;
+  int: number;
+  larkTemplate: string;
+} {
   switch (eventType) {
     case 'escalation':
-      return { hex: '#4338ca', int: 0x4338ca };
+      return { hex: '#4338ca', int: 0x4338ca, larkTemplate: 'indigo' };
     case 'mention':
-      return { hex: '#2563eb', int: 0x2563eb };
+      return { hex: '#2563eb', int: 0x2563eb, larkTemplate: 'blue' };
     case 'sla_due':
-      return { hex: '#d97706', int: 0xd97706 };
+      return { hex: '#d97706', int: 0xd97706, larkTemplate: 'orange' };
     case 'sla_overdue':
-      return { hex: '#dc2626', int: 0xdc2626 };
+      return { hex: '#dc2626', int: 0xdc2626, larkTemplate: 'red' };
+    case 'case_created':
+      return { hex: '#0d9488', int: 0x0d9488, larkTemplate: 'turquoise' };
+    case 'escalation_outcome':
+      return { hex: '#7c3aed', int: 0x7c3aed, larkTemplate: 'purple' };
+    case 'note_added':
+      return { hex: '#0284c7', int: 0x0284c7, larkTemplate: 'wathet' };
+    case 'case_status_changed':
+      return { hex: '#059669', int: 0x059669, larkTemplate: 'green' };
   }
 }
 
-function buildWebhookPayloadForTarget(
+export function buildWebhookPayloadForTarget(
   targetUrl: URL,
   data: {
     eventType: WebhookEventType;
@@ -472,9 +559,10 @@ function buildWebhookPayloadForTarget(
     actorName: string;
     notePreview: string;
     isTest?: boolean;
-  }
+  },
+  signingSecret = ''
 ): Record<string, unknown> {
-  const host = targetUrl.hostname.toLowerCase();
+  const platform = detectWebhookPlatform(targetUrl);
   const color = getWebhookEventColor(data.eventType);
   const timestamp = new Date().toISOString();
 
@@ -487,8 +575,123 @@ function buildWebhookPayloadForTarget(
   ];
   const fullBody = [data.title, data.message, ...lines].filter(Boolean).join('\n');
 
+  // Lark / Feishu Custom Bot v2 Interactive Card
+  if (platform === 'lark') {
+    const cleanSecret = signingSecret.trim();
+    const sig = cleanSecret ? computeLarkWebhookSign(cleanSecret) : null;
+    const fields: Array<{ is_short: boolean; text: { tag: 'lark_md'; content: string } }> = [
+      {
+        is_short: true,
+        text: {
+          tag: 'lark_md',
+          content: `**เลขเคส**\n${escapeLarkMd(data.caseNo)}`,
+        },
+      },
+    ];
+    if (data.actorName) {
+      fields.push({
+        is_short: true,
+        text: {
+          tag: 'lark_md',
+          content: `**ผู้ดำเนินการ**\n${escapeLarkMd(data.actorName)}`,
+        },
+      });
+    }
+    if (data.slaDueAt) {
+      fields.push({
+        is_short: true,
+        text: {
+          tag: 'lark_md',
+          content: `**กำหนด SLA**\n${escapeLarkMd(data.slaDueAt)}`,
+        },
+      });
+    }
+    if (data.issueSummary) {
+      fields.push({
+        is_short: false,
+        text: {
+          tag: 'lark_md',
+          content: `**หัวข้อปัญหา**\n${escapeLarkMd(data.issueSummary.slice(0, 300))}`,
+        },
+      });
+    }
+
+    const elements: Array<Record<string, unknown>> = [
+      {
+        tag: 'div',
+        text: {
+          tag: 'lark_md',
+          content: escapeLarkMd(data.message.slice(0, 1500)),
+        },
+      },
+      {
+        tag: 'div',
+        fields,
+      },
+    ];
+
+    if (data.notePreview) {
+      elements.push(
+        { tag: 'hr' },
+        {
+          tag: 'div',
+          text: {
+            tag: 'lark_md',
+            content: `**หมายเหตุ / รายละเอียด**\n${escapeLarkMd(data.notePreview.slice(0, 1000))}`,
+          },
+        }
+      );
+    }
+
+    if (data.caseUrl) {
+      elements.push({
+        tag: 'action',
+        actions: [
+          {
+            tag: 'button',
+            text: {
+              tag: 'plain_text',
+              content: 'เปิดดูเคสในระบบ',
+            },
+            type: 'primary',
+            url: data.caseUrl,
+          },
+        ],
+      });
+    }
+
+    elements.push({
+      tag: 'note',
+      elements: [
+        {
+          tag: 'plain_text',
+          content: `CRM Desk · ${data.isTest ? 'ข้อความทดสอบ' : data.eventType} · ${timestamp}`,
+        },
+      ],
+    });
+
+    return {
+      ...(sig ? { timestamp: sig.timestamp, sign: sig.sign } : {}),
+      msg_type: 'interactive',
+      card: {
+        config: {
+          wide_screen_mode: true,
+          enable_forward: true,
+        },
+        header: {
+          template: color.larkTemplate,
+          title: {
+            tag: 'plain_text',
+            content: `${data.title} · ${data.caseNo}`.slice(0, 120),
+          },
+        },
+        elements,
+      },
+    };
+  }
+
   // Discord Webhook
-  if (host === 'discord.com' || host.endsWith('.discord.com') || host === 'discordapp.com' || host.endsWith('.discordapp.com')) {
+  if (platform === 'discord') {
     return {
       username: 'CRM Desk',
       content: `**${data.title}**`,
@@ -510,7 +713,7 @@ function buildWebhookPayloadForTarget(
   }
 
   // Slack Webhook
-  if (host === 'hooks.slack.com') {
+  if (platform === 'slack') {
     return {
       text: `${data.title}: ${data.caseNo}`,
       attachments: [
@@ -525,7 +728,7 @@ function buildWebhookPayloadForTarget(
   }
 
   // Google Chat Webhook
-  if (host === 'chat.googleapis.com') {
+  if (platform === 'google_chat') {
     return {
       text: `*${data.title}*\n${[data.message, ...lines].filter(Boolean).join('\n')}`,
     };
@@ -549,12 +752,41 @@ function buildWebhookPayloadForTarget(
   };
 }
 
+function extractWebhookBodyError(respText: string, platform: WebhookPlatform): string | null {
+  const trimmed = respText.trim();
+  if (!trimmed || !trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      code?: unknown;
+      msg?: unknown;
+      StatusCode?: unknown;
+      StatusMessage?: unknown;
+    };
+    if (typeof parsed.code === 'number' && parsed.code !== 0) {
+      const msg = typeof parsed.msg === 'string' && parsed.msg ? parsed.msg : 'ส่งข้อความไม่สำเร็จ';
+      return `${platform === 'lark' ? 'Lark' : 'Webhook'} Error (${parsed.code}): ${msg.slice(0, 140)}`;
+    }
+    if (typeof parsed.StatusCode === 'number' && parsed.StatusCode !== 0) {
+      const msg =
+        typeof parsed.StatusMessage === 'string' && parsed.StatusMessage
+          ? parsed.StatusMessage
+          : 'ส่งข้อความไม่สำเร็จ';
+      return `${platform === 'lark' ? 'Lark' : 'Webhook'} Error (${parsed.StatusCode}): ${msg.slice(0, 140)}`;
+    }
+  } catch {
+    // ignore non-JSON body
+  }
+  return null;
+}
+
 async function deliverWebhookRequest(
   rawUrl: string,
-  payloadInput: Parameters<typeof buildWebhookPayloadForTarget>[1]
+  payloadInput: Parameters<typeof buildWebhookPayloadForTarget>[1],
+  signingSecret = ''
 ): Promise<void> {
   const parsedUrl = await validateAndCheckWebhookUrl(rawUrl);
-  const body = buildWebhookPayloadForTarget(parsedUrl, payloadInput);
+  const platform = detectWebhookPlatform(parsedUrl);
+  const body = buildWebhookPayloadForTarget(parsedUrl, payloadInput, signingSecret);
   const resp = await fetch(parsedUrl.toString(), {
     method: 'POST',
     headers: {
@@ -565,9 +797,18 @@ async function deliverWebhookRequest(
     redirect: 'error',
     signal: AbortSignal.timeout(8000),
   });
+  const respText = await resp.text().catch(() => '');
   if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    throw new Error(`HTTP ${resp.status}${errText ? `: ${errText.slice(0, 140)}` : ''}`);
+    const bodyErr = extractWebhookBodyError(respText, platform);
+    if (bodyErr) {
+      throw new Error(`HTTP ${resp.status} — ${bodyErr}`);
+    }
+    throw new Error(`HTTP ${resp.status}${respText ? `: ${respText.slice(0, 140)}` : ''}`);
+  }
+  // Lark Custom Bot v2 returns HTTP 200 even when keyword/signature/schema fails
+  const apiErr = extractWebhookBodyError(respText, platform);
+  if (apiErr) {
+    throw new Error(apiErr);
   }
 }
 
@@ -798,6 +1039,7 @@ export async function createAppServer(
     CREATE TABLE IF NOT EXISTS team_webhooks (
       team_id TEXT PRIMARY KEY,
       webhook_url TEXT NOT NULL,
+      signing_secret TEXT NOT NULL DEFAULT '',
       enabled INTEGER NOT NULL DEFAULT 1,
       events_json TEXT NOT NULL,
       last_status TEXT,
@@ -811,6 +1053,11 @@ export async function createAppServer(
       created_at INTEGER NOT NULL
     );
   `);
+
+  const webhookCols = db.prepare(`PRAGMA table_info(team_webhooks)`).all() as Array<{ name: string }>;
+  if (!webhookCols.some((c) => c.name === 'signing_secret')) {
+    db.exec(`ALTER TABLE team_webhooks ADD COLUMN signing_secret TEXT NOT NULL DEFAULT '';`);
+  }
 
   const insertStmt = db.prepare(`
     INSERT INTO note_attachments (
@@ -829,10 +1076,11 @@ export async function createAppServer(
   const getWebhookStmt = db.prepare(`SELECT * FROM team_webhooks WHERE team_id = ?`);
   const upsertWebhookStmt = db.prepare(`
     INSERT INTO team_webhooks (
-      team_id, webhook_url, enabled, events_json, last_status, last_error, last_sent_at, updated_by, updated_at
-    ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
+      team_id, webhook_url, signing_secret, enabled, events_json, last_status, last_error, last_sent_at, updated_by, updated_at
+    ) VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
     ON CONFLICT(team_id) DO UPDATE SET
       webhook_url = excluded.webhook_url,
+      signing_secret = excluded.signing_secret,
       enabled = excluded.enabled,
       events_json = excluded.events_json,
       updated_by = excluded.updated_by,
@@ -1533,6 +1781,18 @@ export async function createAppServer(
         return;
       }
 
+      const rawSecret = typeof body.signing_secret === 'string' ? body.signing_secret.trim() : '';
+      if (rawSecret.length > 512) {
+        res.status(400).json({ error: 'Signing Secret ต้องมีความยาวไม่เกิน 512 ตัวอักษร' });
+        return;
+      }
+      let finalSecret = existingRow?.signing_secret ?? '';
+      if (body.clear_secret === true) {
+        finalSecret = '';
+      } else if (rawSecret) {
+        finalSecret = rawSecret;
+      }
+
       const enabled = body.enabled !== false;
       const rawEvents = Array.isArray(body.events) ? body.events : [];
       const events = rawEvents.filter((item): item is WebhookEventType =>
@@ -1544,6 +1804,7 @@ export async function createAppServer(
       upsertWebhookStmt.run(
         teamId,
         finalUrl,
+        finalSecret,
         enabled ? 1 : 0,
         JSON.stringify(uniqueEvents),
         req.authUid ?? '',
@@ -1593,20 +1854,24 @@ export async function createAppServer(
       const nowIso = new Date().toISOString();
 
       try {
-        await deliverWebhookRequest(row.webhook_url, {
-          eventType: 'mention',
-          title: `ทดสอบแจ้งเตือน Webhook — ทีม ${teamName}`,
-          message: 'การเชื่อมต่อห้องแชทกับ CRM Desk สำเร็จ พร้อมรับแจ้งเตือน Escalate, @Mention และ SLA',
-          teamId,
-          caseId: 'test',
-          caseNo: 'CRM-TEST-001',
-          caseUrl: '',
-          issueSummary: 'ข้อความทดสอบการเชื่อมต่อ Webhook',
-          slaDueAt: new Date().toISOString().slice(0, 10),
-          actorName: req.staffUser?.displayName || 'Admin',
-          notePreview: 'ทดสอบส่งจากหน้าจัดการทีม CRM Desk',
-          isTest: true,
-        });
+        await deliverWebhookRequest(
+          row.webhook_url,
+          {
+            eventType: 'mention',
+            title: `ทดสอบแจ้งเตือน Webhook — ทีม ${teamName}`,
+            message: 'การเชื่อมต่อห้องแชทกับ CRM Desk สำเร็จ พร้อมรับแจ้งเตือน Escalate, @Mention และ SLA',
+            teamId,
+            caseId: 'test',
+            caseNo: 'CRM-TEST-001',
+            caseUrl: '',
+            issueSummary: 'ข้อความทดสอบการเชื่อมต่อ Webhook',
+            slaDueAt: new Date().toISOString().slice(0, 10),
+            actorName: req.staffUser?.displayName || 'Admin',
+            notePreview: 'ทดสอบส่งจากหน้าจัดการทีม CRM Desk',
+            isTest: true,
+          },
+          row.signing_secret
+        );
         updateWebhookStatusStmt.run('success', '', nowIso, teamId);
         const updated = getWebhookStmt.get(teamId) as TeamWebhookRow;
         res.json({ ok: true, webhook: serializeTeamWebhookRow(updated) });
@@ -1668,15 +1933,17 @@ export async function createAppServer(
       const rawDedup = typeof body.dedupKey === 'string' ? body.dedupKey.trim().slice(0, 180) : '';
 
       const title = formatWebhookEventTitle(eventType);
-      const message =
-        extraInfo ||
-        (eventType === 'escalation'
-          ? `มีการส่งต่อเคส ${caseNo} มายังทีมของคุณ`
-          : eventType === 'mention'
-            ? `${actorName} ได้แท็กทีมหรือผู้ร่วมงานในเคส ${caseNo}`
-            : eventType === 'sla_overdue'
-              ? `เคส ${caseNo} เกินกำหนด SLA แล้ว กรุณาเร่งตรวจสอบ`
-              : `เคส ${caseNo} ครบกำหนด SLA วันนี้`);
+      const defaultMessages: Record<WebhookEventType, string> = {
+        escalation: `มีการส่งต่อเคส ${caseNo} มายังทีมของคุณ`,
+        mention: `${actorName} ได้แท็กทีมหรือผู้ร่วมงานในเคส ${caseNo}`,
+        sla_due: `เคส ${caseNo} ครบกำหนด SLA วันนี้`,
+        sla_overdue: `เคส ${caseNo} เกินกำหนด SLA แล้ว กรุณาเร่งตรวจสอบ`,
+        case_created: `${actorName} เปิดเคสใหม่ ${caseNo} เข้าทีม`,
+        escalation_outcome: `อัปเดตผลการส่งต่อเคส ${caseNo}`,
+        note_added: `${actorName} บันทึก Internal Note ใหม่ในเคส ${caseNo}`,
+        case_status_changed: `${actorName} ปรับสถานะเคส ${caseNo}`,
+      };
+      const message = extraInfo || defaultMessages[eventType];
 
       let sentCount = 0;
       const nowMs = Date.now();
@@ -1697,19 +1964,23 @@ export async function createAppServer(
         }
 
         try {
-          await deliverWebhookRequest(row.webhook_url, {
-            eventType,
-            title,
-            message,
-            teamId,
-            caseId,
-            caseNo,
-            caseUrl,
-            issueSummary,
-            slaDueAt,
-            actorName,
-            notePreview,
-          });
+          await deliverWebhookRequest(
+            row.webhook_url,
+            {
+              eventType,
+              title,
+              message,
+              teamId,
+              caseId,
+              caseNo,
+              caseUrl,
+              issueSummary,
+              slaDueAt,
+              actorName,
+              notePreview,
+            },
+            row.signing_secret
+          );
           updateWebhookStatusStmt.run('success', '', nowIso, teamId);
           sentCount += 1;
         } catch (err) {
