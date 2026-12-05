@@ -8,12 +8,14 @@ import {
   KeyRound,
   LayoutDashboard,
   LogOut,
+  Megaphone,
   Menu,
   Plus,
   Shield,
   X,
 } from 'lucide-react';
 import { AdminPanelView } from './components/AdminPanelView.tsx';
+import { AnnouncementsView } from './components/AnnouncementsView.tsx';
 import { BrandLogo } from './components/BrandLogo.tsx';
 import { CaseListView } from './components/CaseListView.tsx';
 import { CaseModal } from './components/CaseModal.tsx';
@@ -24,7 +26,9 @@ import { FaqView } from './components/FaqView.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { NoteNotificationBell } from './components/NoteNotificationBell.tsx';
 import { SlaAlertModal } from './components/SlaAlertModal.tsx';
+import { TeamAnnouncementBanner } from './components/TeamAnnouncementBanner.tsx';
 import { ToastContainer, type ToastMessage } from './components/ToastContainer.tsx';
+import { filterVisibleAnnouncementsForUser } from './lib/announcements.ts';
 import { playInternalNoteChime, unlockAudio } from './lib/bell.ts';
 import { resolveCaseLinkDisplay } from './lib/caseLink.ts';
 import { auth } from './lib/firebase.ts';
@@ -53,6 +57,7 @@ import {
   subscribeRawCases,
   subscribeRejectedOutgoingEscalations,
   subscribeStaffDirectory,
+  subscribeTeamAnnouncements,
   subscribeTeams,
   updateCaseDoc,
   type RawCaseDoc,
@@ -74,11 +79,12 @@ import type {
   Position,
   StaffEntry,
   Team,
+  TeamAnnouncement,
   UserCaseAck,
   UserPublic,
 } from './types.ts';
 
-type NavView = 'dashboard' | 'cases' | 'faq' | 'admin';
+type NavView = 'dashboard' | 'cases' | 'announcements' | 'faq' | 'admin';
 
 export default function App() {
   const [checkingAuth, setCheckingAuth] = useState(true);
@@ -99,6 +105,7 @@ export default function App() {
   const [noteNotifications, setNoteNotifications] = useState<NoteNotification[]>([]);
   const [faqs, setFaqs] = useState<FaqItem[]>([]);
   const [faqCategories, setFaqCategories] = useState<FaqCategoryItem[]>([]);
+  const [announcements, setAnnouncements] = useState<TeamAnnouncement[]>([]);
   const [loadingFaqs, setLoadingFaqs] = useState(true);
   const [loadingFaqCategories, setLoadingFaqCategories] = useState(true);
   const [loadingData, setLoadingData] = useState(true);
@@ -165,6 +172,7 @@ export default function App() {
     setNoteNotifications([]);
     setFaqs([]);
     setFaqCategories([]);
+    setAnnouncements([]);
     setTeams([]);
     setPositions([]);
     setActiveUsers([]);
@@ -376,6 +384,7 @@ export default function App() {
         onErr
       )
     );
+    unsubs.push(subscribeTeamAnnouncements(subscribedUser, setAnnouncements, onErr));
 
     const ticker = setInterval(() => {
       setNowMs(Date.now());
@@ -404,6 +413,13 @@ export default function App() {
     }
     return activeUsers;
   }, [currentUser, activeUsers]);
+
+  const canManageAnnouncements = currentUser?.role === 'admin' || currentUser?.role === 'tl';
+
+  const visibleAnnouncements = useMemo(() => {
+    if (!currentUser) return [];
+    return filterVisibleAnnouncementsForUser(announcements, currentUser.team_id, nowMs);
+  }, [announcements, currentUser, nowMs]);
 
   // Automatically purge closed cases once their 15-day retention countdown expires
   useEffect(() => {
@@ -625,9 +641,20 @@ export default function App() {
     );
   }
 
-  const navItems: { id: NavView; label: string; icon: typeof LayoutDashboard }[] = [
+  const navItems: {
+    id: NavView;
+    label: string;
+    icon: typeof LayoutDashboard;
+    badgeCount?: number;
+  }[] = [
     { id: 'dashboard', label: 'แดชบอร์ดติดตามเคส', icon: LayoutDashboard },
     { id: 'cases', label: 'รายการเคส To-Do', icon: CheckSquare },
+    {
+      id: 'announcements',
+      label: 'ประกาศทีม',
+      icon: Megaphone,
+      badgeCount: visibleAnnouncements.length,
+    },
     { id: 'faq', label: 'คลังคำตอบ FAQ', icon: BookOpenText },
   ];
   if (currentUser.role === 'admin') {
@@ -639,9 +666,11 @@ export default function App() {
       ? 'แดชบอร์ดติดตามเคส'
       : activeView === 'cases'
         ? 'รายการเคส To-Do'
-        : activeView === 'faq'
-          ? 'คลังคำตอบ FAQ'
-          : 'จัดการระบบ (Admin)';
+        : activeView === 'announcements'
+          ? 'ประกาศทีม'
+          : activeView === 'faq'
+            ? 'คลังคำตอบ FAQ'
+            : 'จัดการระบบ (Admin)';
 
   const userInitial = (currentUser.display_name || currentUser.username || 'U').trim().charAt(0).toUpperCase();
 
@@ -673,7 +702,16 @@ export default function App() {
                   }`}
                 >
                   <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-blue-700' : 'text-slate-400'}`} />
-                  <span>{item.label}</span>
+                  <span className="flex-1 text-left">{item.label}</span>
+                  {item.badgeCount !== undefined && item.badgeCount > 0 && (
+                    <span
+                      className={`font-mono text-xs tabular-nums font-semibold ${
+                        active ? 'text-blue-700' : 'text-red-600'
+                      }`}
+                    >
+                      {item.badgeCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -766,7 +804,16 @@ export default function App() {
                       }`}
                     >
                       <Icon className="w-4 h-4 shrink-0" />
-                      <span>{item.label}</span>
+                      <span className="flex-1 text-left">{item.label}</span>
+                      {item.badgeCount !== undefined && item.badgeCount > 0 && (
+                        <span
+                          className={`font-mono text-xs tabular-nums font-semibold ${
+                            active ? 'text-blue-700' : 'text-red-600'
+                          }`}
+                        >
+                          {item.badgeCount}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -868,6 +915,21 @@ export default function App() {
           </div>
         </header>
 
+        {/* Pinned Team Incident / Announcement Banner (hidden on Announcements view to avoid duplication) */}
+        {activeView !== 'announcements' && (
+          <TeamAnnouncementBanner
+            announcements={visibleAnnouncements}
+            cases={cases}
+            canManage={canManageAnnouncements}
+            onOpenManageModal={() => setActiveView('announcements')}
+            onInspectCase={(item) => {
+              setEditingCase(item);
+              setCaseModalOpen(true);
+            }}
+            onNotify={showToast}
+          />
+        )}
+
         {/* Main Viewport */}
         <main key={activeView} className="crm-view-enter flex-1 p-4 sm:p-8 max-w-[1440px] w-full mx-auto">
           {activeView === 'dashboard' && (
@@ -927,6 +989,21 @@ export default function App() {
               }}
               onQuickStatus={handleQuickStatus}
               onAcknowledgeOne={(item) => handleAcknowledgeOne(item)}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeView === 'announcements' && (
+            <AnnouncementsView
+              currentUser={currentUser}
+              teams={teams}
+              announcements={announcements}
+              cases={cases}
+              nowMs={nowMs}
+              onInspectCase={(item) => {
+                setEditingCase(item);
+                setCaseModalOpen(true);
+              }}
               onNotify={showToast}
             />
           )}
@@ -1003,6 +1080,7 @@ export default function App() {
         onInspectCaseById={handleInspectCaseById}
         onClose={() => setEscalationModalOpen(false)}
       />
+
       {/* Change Own Password Modal */}
       <ChangePasswordModal
         open={changePasswordOpen}

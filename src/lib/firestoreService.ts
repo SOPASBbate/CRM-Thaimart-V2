@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -47,6 +48,7 @@ import { dispatchTeamWebhook } from './webhookService.ts';
 import type {
   AckHistoryEntry,
   AlertStage,
+  AnnouncementSeverity,
   AssigneeStat,
   AttachmentKind,
   CaseActivityActionType,
@@ -68,6 +70,7 @@ import type {
   RoleLevel,
   StaffEntry,
   Team,
+  TeamAnnouncement,
   TeamStat,
   UserCaseAck,
   UserPublic,
@@ -3916,7 +3919,8 @@ export async function deletePositionDoc(pos: Position, staffList: StaffEntry[]):
 // ==================== CS FAQ KNOWLEDGE BASE ====================
 
 async function requireTlOrAdminUser(
-  currentUser: UserPublic
+  currentUser: UserPublic,
+  permissionDeniedMessage = 'เฉพาะหัวหน้าทีม (TL) ขึ้นไปเท่านั้นที่สามารถเพิ่ม แก้ไข หรือลบ FAQ และหมวดหมู่ได้'
 ): Promise<{ activeUid: string; authUser: UserPublic; actorName: string }> {
   const activeUid = auth.currentUser?.uid;
   if (!activeUid) {
@@ -3924,7 +3928,7 @@ async function requireTlOrAdminUser(
   }
   const authUser = await fetchAuthoritativeUserProfile(activeUid, currentUser);
   if (authUser.role !== 'admin' && authUser.role !== 'tl') {
-    throw new Error('เฉพาะหัวหน้าทีม (TL) ขึ้นไปเท่านั้นที่สามารถเพิ่ม แก้ไข หรือลบ FAQ และหมวดหมู่ได้');
+    throw new Error(permissionDeniedMessage);
   }
   const actorName = (authUser.display_name || authUser.username || 'Staff')
     .trim()
@@ -4319,4 +4323,272 @@ export async function seedSampleFaqsDoc(
     .catch((err) => handleFirestoreError(err, OperationType.WRITE, 'faqs'));
   return count;
 }
+
+// ==================== TEAM INCIDENT / ANNOUNCEMENT BANNERS ====================
+
+const ANNOUNCEMENT_MANAGER_DENIED_MSG =
+  'เฉพาะหัวหน้าทีม (TL) หรือ Admin เท่านั้นที่สามารถจัดการแถบประกาศสำคัญของทีมได้';
+
+function normalizeAnnouncementSeverity(raw: unknown): AnnouncementSeverity {
+  if (raw === 'critical' || raw === 'warning' || raw === 'info') {
+    return raw;
+  }
+  return 'info';
+}
+
+function mapTeamAnnouncementSnapshotDoc(
+  id: string,
+  data: Record<string, unknown>
+): TeamAnnouncement {
+  return {
+    id,
+    title: String(data.title ?? '').trim(),
+    message: String(data.message ?? '').trim(),
+    severity: normalizeAnnouncementSeverity(data.severity),
+    scope_team_id: String(data.scope_team_id ?? 'all').trim() || 'all',
+    scope_team_name: String(data.scope_team_name ?? 'ทุกทีม').trim() || 'ทุกทีม',
+    reference_case_no: String(data.reference_case_no ?? '').trim(),
+    action_guide: String(data.action_guide ?? '').trim(),
+    is_active: Boolean(data.is_active),
+    expires_at: String(data.expires_at ?? '').trim(),
+    created_by: String(data.created_by ?? ''),
+    created_by_name: String(data.created_by_name ?? ''),
+    updated_by: String(data.updated_by ?? ''),
+    updated_by_name: String(data.updated_by_name ?? ''),
+    created_at: timestampToIso(data.created_at),
+    updated_at: timestampToIso(data.updated_at),
+  };
+}
+
+export function subscribeTeamAnnouncements(
+  currentUser: UserPublic,
+  onData: (items: TeamAnnouncement[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = 'team_announcements';
+  const isManager = currentUser.role === 'admin' || currentUser.role === 'tl';
+
+  if (isManager) {
+    const q = query(collection(db, path), limit(50));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list = snapshot.docs
+          .map((d) => mapTeamAnnouncementSnapshotDoc(d.id, d.data()))
+          .filter((item) => item.title.length > 0 && item.message.length > 0);
+        onData(list);
+      },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.LIST, path);
+        } catch (wrapped) {
+          onError(wrapped as Error);
+        }
+      }
+    );
+  }
+
+  // Agents query strictly active global + own-team announcements via two static-rule-safe listeners
+  const globalMap = new Map<string, TeamAnnouncement>();
+  const teamMap = new Map<string, TeamAnnouncement>();
+
+  const emitMerged = () => {
+    const merged = new Map<string, TeamAnnouncement>([...globalMap, ...teamMap]);
+    onData(Array.from(merged.values()));
+  };
+
+  const handleListErr = (error: unknown) => {
+    try {
+      handleFirestoreError(error, OperationType.LIST, path);
+    } catch (wrapped) {
+      onError(wrapped as Error);
+    }
+  };
+
+  const unsubGlobal = onSnapshot(
+    query(
+      collection(db, path),
+      where('is_active', '==', true),
+      where('scope_team_id', '==', 'all'),
+      limit(30)
+    ),
+    (snapshot) => {
+      globalMap.clear();
+      for (const d of snapshot.docs) {
+        const mapped = mapTeamAnnouncementSnapshotDoc(d.id, d.data());
+        if (mapped.title && mapped.message) {
+          globalMap.set(d.id, mapped);
+        }
+      }
+      emitMerged();
+    },
+    handleListErr
+  );
+
+  const unsubTeam = onSnapshot(
+    query(
+      collection(db, path),
+      where('is_active', '==', true),
+      where('scope_team_id', '==', currentUser.team_id),
+      limit(30)
+    ),
+    (snapshot) => {
+      teamMap.clear();
+      for (const d of snapshot.docs) {
+        const mapped = mapTeamAnnouncementSnapshotDoc(d.id, d.data());
+        if (mapped.title && mapped.message) {
+          teamMap.set(d.id, mapped);
+        }
+      }
+      emitMerged();
+    },
+    handleListErr
+  );
+
+  return () => {
+    unsubGlobal();
+    unsubTeam();
+  };
+}
+
+export interface UpsertTeamAnnouncementInput {
+  title: string;
+  message: string;
+  severity: AnnouncementSeverity;
+  scope_team_id: string;
+  reference_case_no?: string;
+  action_guide?: string;
+  is_active: boolean;
+  expires_at?: string;
+}
+
+function validateAndSanitizeAnnouncementInput(
+  input: UpsertTeamAnnouncementInput,
+  teams: Team[]
+) {
+  const title = input.title.trim().slice(0, 120);
+  const message = input.message.trim().slice(0, 600);
+  const severity = normalizeAnnouncementSeverity(input.severity);
+  const rawScopeTeamId = (input.scope_team_id || 'all').trim();
+  const referenceCaseNo = (input.reference_case_no ?? '').trim().slice(0, 120);
+  const actionGuide = (input.action_guide ?? '').trim().slice(0, 300);
+  const expiresAt = (input.expires_at ?? '').trim().slice(0, 64);
+
+  if (!title) {
+    throw new Error('กรุณาระบุหัวข้อประกาศสำคัญ');
+  }
+  if (!message) {
+    throw new Error('กรุณาระบุรายละเอียดประกาศและแนวทางปฏิบัติสำหรับทีม');
+  }
+
+  let scopeTeamId = 'all';
+  let scopeTeamName = 'ทุกทีม';
+  if (rawScopeTeamId !== 'all') {
+    if (!VALID_ID_RE.test(rawScopeTeamId)) {
+      throw new Error('รหัสทีมที่เลือกไม่ถูกต้อง');
+    }
+    const matchedTeam = teams.find((t) => t.id === rawScopeTeamId);
+    if (!matchedTeam) {
+      throw new Error('ไม่พบทีมที่เลือกในระบบ');
+    }
+    scopeTeamId = matchedTeam.id;
+    scopeTeamName = matchedTeam.name.trim().slice(0, 80) || matchedTeam.id;
+  }
+
+  return {
+    title,
+    message,
+    severity,
+    scope_team_id: scopeTeamId,
+    scope_team_name: scopeTeamName,
+    reference_case_no: referenceCaseNo,
+    action_guide: actionGuide,
+    is_active: Boolean(input.is_active),
+    expires_at: expiresAt,
+  };
+}
+
+export async function createTeamAnnouncementDoc(
+  currentUser: UserPublic,
+  input: UpsertTeamAnnouncementInput,
+  teams: Team[]
+): Promise<string> {
+  const { activeUid, actorName } = await requireTlOrAdminUser(
+    currentUser,
+    ANNOUNCEMENT_MANAGER_DENIED_MSG
+  );
+  const clean = validateAndSanitizeAnnouncementInput(input, teams);
+
+  const newRef = doc(collection(db, 'team_announcements'));
+  await setDoc(newRef, {
+    id: newRef.id,
+    ...clean,
+    created_by: activeUid,
+    created_by_name: actorName,
+    updated_by: activeUid,
+    updated_by_name: actorName,
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  }).catch((err) =>
+    handleFirestoreError(err, OperationType.CREATE, `team_announcements/${newRef.id}`)
+  );
+
+  return newRef.id;
+}
+
+export async function updateTeamAnnouncementDoc(
+  currentUser: UserPublic,
+  announcement: TeamAnnouncement,
+  input: UpsertTeamAnnouncementInput,
+  teams: Team[]
+): Promise<void> {
+  const { activeUid, actorName } = await requireTlOrAdminUser(
+    currentUser,
+    ANNOUNCEMENT_MANAGER_DENIED_MSG
+  );
+  const clean = validateAndSanitizeAnnouncementInput(input, teams);
+
+  await updateDoc(doc(db, 'team_announcements', announcement.id), {
+    ...clean,
+    updated_by: activeUid,
+    updated_by_name: actorName,
+    updated_at: serverTimestamp(),
+  }).catch((err) =>
+    handleFirestoreError(err, OperationType.UPDATE, `team_announcements/${announcement.id}`)
+  );
+}
+
+export async function toggleTeamAnnouncementActiveDoc(
+  currentUser: UserPublic,
+  announcement: TeamAnnouncement
+): Promise<void> {
+  const { activeUid, actorName } = await requireTlOrAdminUser(
+    currentUser,
+    ANNOUNCEMENT_MANAGER_DENIED_MSG
+  );
+
+  await updateDoc(doc(db, 'team_announcements', announcement.id), {
+    is_active: !announcement.is_active,
+    updated_by: activeUid,
+    updated_by_name: actorName,
+    updated_at: serverTimestamp(),
+  }).catch((err) =>
+    handleFirestoreError(err, OperationType.UPDATE, `team_announcements/${announcement.id}`)
+  );
+}
+
+export async function deleteTeamAnnouncementDoc(
+  currentUser: UserPublic,
+  announcementId: string
+): Promise<void> {
+  await requireTlOrAdminUser(currentUser, ANNOUNCEMENT_MANAGER_DENIED_MSG);
+  const cleanId = announcementId.trim();
+  if (!cleanId || !VALID_ID_RE.test(cleanId)) {
+    throw new Error('รหัสประกาศไม่ถูกต้อง');
+  }
+  await deleteDoc(doc(db, 'team_announcements', cleanId)).catch((err) =>
+    handleFirestoreError(err, OperationType.DELETE, `team_announcements/${cleanId}`)
+  );
+}
+
 

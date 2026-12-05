@@ -51,6 +51,14 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
+    if (parsed.idToken === 'token-tl') {
+      return new Response(
+        JSON.stringify({
+          users: [{ localId: 'uid_tl', email: 'tl1@crmdesk.local', emailVerified: false }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     if (parsed.idToken === 'token-disabled') {
       return new Response(
         JSON.stringify({
@@ -118,6 +126,20 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     );
   }
 
+  if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/users/uid_tl')) {
+    return new Response(
+      JSON.stringify({
+        fields: {
+          is_active: { booleanValue: true },
+          role: { stringValue: 'tl' },
+          team_id: { stringValue: 'line_oa' },
+          display_name: { stringValue: 'Team Lead One' },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+
   if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/admins/uid_admin')) {
     return new Response(JSON.stringify({ fields: { uid: { stringValue: 'uid_admin' } } }), {
       status: 200,
@@ -129,6 +151,9 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
   }
   if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/admins/uid_agent_2')) {
+    return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
+  }
+  if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/admins/uid_tl')) {
     return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
   }
 
@@ -192,6 +217,11 @@ try {
     ['GET', '/api/admin/webhooks'],
     ['PUT', '/api/admin/webhooks/line_oa'],
     ['POST', '/api/webhooks/dispatch'],
+    ['GET', '/api/announcements/webhook'],
+    ['PUT', '/api/announcements/webhook'],
+    ['DELETE', '/api/announcements/webhook'],
+    ['POST', '/api/announcements/webhook/test'],
+    ['POST', '/api/announcements/webhook/dispatch'],
     ['POST', '/api/attachments/init'],
     ['POST', '/api/attachments'],
     ['POST', '/api/attachments/'],
@@ -880,7 +910,167 @@ try {
     await faqMockServer.close();
   }
 
-  console.log('Verified all server.ts API, RBAC, SSRF, attachment, webhook dedup, and FAQ AI tests.');
+  // 10. Dedicated Team Announcement Lark Webhook (separate group, TL/Admin RBAC, SSRF, Interactive Card, isolation)
+  for (const [method, endpoint] of [
+    ['GET', '/api/announcements/webhook'],
+    ['PUT', '/api/announcements/webhook'],
+    ['DELETE', '/api/announcements/webhook'],
+    ['POST', '/api/announcements/webhook/test'],
+    ['POST', '/api/announcements/webhook/dispatch'],
+  ] as const) {
+    const agentDenied = await originalFetch(`${baseUrl}${endpoint}`, {
+      method,
+      headers: { Authorization: 'Bearer token-agent', 'Content-Type': 'application/json' },
+      body: method === 'GET' || method === 'DELETE' ? undefined : JSON.stringify({}),
+    });
+    assert.equal(agentDenied.status, 403, `Agent must be denied ${method} ${endpoint}`);
+  }
+
+  // SSRF blocked for announcement webhook
+  const annSsrf = await originalFetch(`${baseUrl}/api/announcements/webhook`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer token-tl', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      channel_name: 'กลุ่มประกาศทีม',
+      webhook_url: 'https://127.0.0.1/hook',
+      enabled: true,
+    }),
+  });
+  assert.equal(annSsrf.status, 400);
+
+  // Dispatch before configured returns skippedReason=not_configured
+  const annUnconfiguredDispatch = await originalFetch(`${baseUrl}/api/announcements/webhook/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-tl', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Test', message: 'Body' }),
+  });
+  assert.equal(annUnconfiguredDispatch.status, 200);
+  assert.deepEqual(await annUnconfiguredDispatch.json(), {
+    ok: true,
+    sent: false,
+    skippedReason: 'not_configured',
+  });
+
+  // TL configures separate Lark group for announcements
+  const annSecret = 'ann-lark-secret-999';
+  const saveAnnRes = await originalFetch(`${baseUrl}/api/announcements/webhook`, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer token-tl', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      channel_name: 'ห้องประกาศ Team Operation',
+      webhook_url: 'https://open.larksuite.com/open-apis/bot/v2/hook/ann-hook-secret-8888',
+      signing_secret: annSecret,
+      enabled: true,
+    }),
+  });
+  assert.equal(saveAnnRes.status, 200);
+  const saveAnnJson = (await saveAnnRes.json()) as {
+    webhook: {
+      has_webhook: boolean;
+      channel_name: string;
+      masked_url: string;
+      platform: string;
+      has_secret: boolean;
+      signing_secret?: unknown;
+    };
+  };
+  assert.equal(saveAnnJson.webhook.has_webhook, true);
+  assert.equal(saveAnnJson.webhook.channel_name, 'ห้องประกาศ Team Operation');
+  assert.equal(saveAnnJson.webhook.platform, 'lark');
+  assert.equal(saveAnnJson.webhook.has_secret, true);
+  assert.equal(saveAnnJson.webhook.signing_secret, undefined);
+  assert.doesNotMatch(JSON.stringify(saveAnnJson), /ann-hook-secret-8888/);
+  assert.doesNotMatch(JSON.stringify(saveAnnJson), new RegExp(annSecret));
+
+  // Must remain strictly isolated from team_webhooks (/api/admin/webhooks)
+  const adminWebhooksCheck = await originalFetch(`${baseUrl}/api/admin/webhooks`, {
+    headers: { Authorization: 'Bearer token-admin' },
+  });
+  assert.equal(adminWebhooksCheck.status, 200);
+  const adminWebhooksBody = JSON.stringify(await adminWebhooksCheck.json());
+  assert.doesNotMatch(adminWebhooksBody, /ann-hook-secret-8888|ห้องประกาศ Team Operation/);
+
+  // TL dispatches an urgent announcement to the separate Lark group
+  const annBeforeCount = webhookReceived.length;
+  const annDispatchRes = await originalFetch(`${baseUrl}/api/announcements/webhook/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-tl', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      announcementId: 'ann_otp_01',
+      title: 'ระบบ OTP ขัดข้องชั่วคราว',
+      message: 'ทีม Tech กำลังแก้ไข — แจ้งร้านค้าและปิดเคสเพื่อลดเคสซ้ำ',
+      severity: 'critical',
+      scopeTeamName: 'ทุกทีม (Global)',
+      referenceCaseNo: '99123',
+      referenceCaseUrl: 'https://cdp-thaimart.7ideasbpi.biz/cases/99123',
+      actionGuide: 'ขออภัยในความไม่สะดวก ขณะนี้ระบบ OTP กำลังแก้ไขค่ะ',
+      expiresAt: '2026-12-06',
+      actorName: 'Team Lead One',
+    }),
+  });
+  assert.equal(annDispatchRes.status, 200);
+  assert.deepEqual(await annDispatchRes.json(), { ok: true, sent: true });
+  assert.equal(webhookReceived.length, annBeforeCount + 1);
+
+  const annDelivery = webhookReceived[webhookReceived.length - 1];
+  assert.match(annDelivery.url, /ann-hook-secret-8888/);
+  assert.equal(annDelivery.body.msg_type, 'interactive');
+  assert.equal(
+    annDelivery.body.sign,
+    computeLarkWebhookSign(annSecret, String(annDelivery.body.timestamp)).sign
+  );
+  const annCard = annDelivery.body.card as {
+    header?: {
+      template?: string;
+      title?: { content?: string };
+      text_tag_list?: Array<{ tag?: string; color?: string; text?: { content?: string } }>;
+    };
+    elements?: Array<{ tag?: string; text?: { content?: string } }>;
+  };
+  assert.equal(annCard.header?.template, 'red');
+  assert.equal(annCard.header?.text_tag_list?.[0]?.color, 'blue');
+  assert.match(String(annCard.header?.title?.content ?? ''), /ระบบ OTP ขัดข้องชั่วคราว/);
+  assert.ok(annCard.elements?.some((el) => el.tag === 'action'));
+  assert.ok(
+    annCard.elements?.some(
+      (el) =>
+        el.tag === 'div' &&
+        String(el.text?.content ?? '').includes("<font color='red'>") &&
+        String(el.text?.content ?? '').includes("<font color='blue'>")
+    )
+  );
+  assert.ok(
+    annCard.elements?.some(
+      (el) => el.tag === 'div' && String(el.text?.content ?? '').includes('สคริปต์แนะนำ')
+    )
+  );
+
+  // Test endpoint works cleanly
+  const annTestRes = await originalFetch(`${baseUrl}/api/announcements/webhook/test`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-admin' },
+  });
+  assert.equal(annTestRes.status, 200);
+  const annTestJson = (await annTestRes.json()) as { ok: boolean; webhook?: { last_status?: string } };
+  assert.equal(annTestJson.ok, true);
+  assert.equal(annTestJson.webhook?.last_status, 'success');
+
+  // Delete announcement webhook resets cleanly
+  const annDelRes = await originalFetch(`${baseUrl}/api/announcements/webhook`, {
+    method: 'DELETE',
+    headers: { Authorization: 'Bearer token-tl' },
+  });
+  assert.equal(annDelRes.status, 200);
+  const annAfterDelGet = await originalFetch(`${baseUrl}/api/announcements/webhook`, {
+    headers: { Authorization: 'Bearer token-tl' },
+  });
+  assert.equal(annAfterDelGet.status, 200);
+  const annAfterDelJson = (await annAfterDelGet.json()) as { webhook: { has_webhook: boolean } };
+  assert.equal(annAfterDelJson.webhook.has_webhook, false);
+
+  console.log(
+    'Verified all server.ts API, RBAC, SSRF, attachment, webhook dedup, announcement webhook, and FAQ AI tests.'
+  );
 } finally {
   globalThis.fetch = originalFetch;
   await server.close();

@@ -71,7 +71,12 @@ import {
   getSafeCaseUrl,
   resolveCaseLinkDisplay,
 } from './src/lib/caseLink.ts';
-import type { CaseItem, Team, UserPublic } from './src/types.ts';
+import {
+  filterVisibleAnnouncementsForUser,
+  isAnnouncementExpired,
+  sortAllAnnouncementsForManager,
+} from './src/lib/announcements.ts';
+import type { CaseItem, Team, TeamAnnouncement, UserPublic } from './src/types.ts';
 
 function makeLocalMs(year: number, month: number, day: number, hour = 10, min = 0): number {
   return new Date(year, month - 1, day, hour, min, 0, 0).getTime();
@@ -514,10 +519,138 @@ assert.match(caseModalSource, /deleteCaseHistoryEntryDoc/);
 assert.match(caseModalSource, /deleteInternalNoteDoc\(currentUser, activeCase\.id, note\)/);
 assert.match(caseModalSource, /\{isAdmin && item\.deletable && item\.deleteTarget &&/);
 
-console.log(
-  'Verified all Firestore rule invariants, partial-update guards, append-only activity audit logs, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, FAQ & Category rules, TL+ service guards, AttachmentImage diagnostics, upload classification, and Hybrid Instant FAQ engine.'
+// Verify Team Incident / Announcement Banner rules, service hooks, and pure priority/expiry/scope logic
+assert.match(rulesSource, /match \/team_announcements\/\{announcementId\}/);
+assert.match(rulesSource, /function isValidAnnouncementSeverity\(/);
+assert.match(rulesSource, /function isValidTeamAnnouncement\(/);
+const announcementRuleMatch = rulesSource.match(/match \/team_announcements\/\{announcementId\} \{[\s\S]*?\n    \}/);
+assert.ok(announcementRuleMatch, 'team_announcements rule block must exist');
+assert.match(announcementRuleMatch[0], /\(isAdmin\(\) \|\| isTL\(\) \|\| \(existing\(\)\.is_active == true && \(existing\(\)\.scope_team_id == 'all' \|\| existing\(\)\.scope_team_id == userDoc\(\)\.team_id\)\)\)/);
+assert.match(announcementRuleMatch[0], /allow create: if \(isAdmin\(\) \|\| isTL\(\)\)/);
+assert.match(announcementRuleMatch[0], /allow update: if \(isAdmin\(\) \|\| isTL\(\)\)/);
+assert.match(announcementRuleMatch[0], /allow delete: if \(isAdmin\(\) \|\| isTL\(\)\)/);
+
+assert.match(serviceSource, /export function subscribeTeamAnnouncements\(/);
+assert.match(serviceSource, /export async function createTeamAnnouncementDoc\(/);
+assert.match(serviceSource, /export async function updateTeamAnnouncementDoc\(/);
+assert.match(serviceSource, /export async function toggleTeamAnnouncementActiveDoc\(/);
+assert.match(serviceSource, /export async function deleteTeamAnnouncementDoc\(/);
+
+const annBaseNow = makeLocalMs(2026, 12, 5, 10, 0);
+assert.equal(isAnnouncementExpired('', annBaseNow), false);
+assert.equal(isAnnouncementExpired('2026-12-05', annBaseNow), false);
+assert.equal(isAnnouncementExpired('2026-12-04', annBaseNow), true);
+assert.equal(isAnnouncementExpired('2026-12-06', annBaseNow), false);
+
+const mockAnnouncements: TeamAnnouncement[] = [
+  {
+    id: 'ann_info_global',
+    title: 'ประกาศทั่วไป',
+    message: 'แจ้งอัปเดตคู่มือ',
+    severity: 'info',
+    scope_team_id: 'all',
+    scope_team_name: 'ทุกทีม',
+    reference_case_no: '',
+    action_guide: '',
+    is_active: true,
+    expires_at: '',
+    created_by: 'u_tl',
+    created_by_name: 'TL',
+    updated_by: 'u_tl',
+    updated_by_name: 'TL',
+    created_at: '2026-12-05T08:00:00.000Z',
+    updated_at: '2026-12-05T08:00:00.000Z',
+  },
+  {
+    id: 'ann_crit_line',
+    title: 'ระบบ OTP ขัดข้อง',
+    message: 'ทีม Tech กำลังแก้ไข',
+    severity: 'critical',
+    scope_team_id: 'line_oa',
+    scope_team_name: 'Line OA',
+    reference_case_no: 'INC-091',
+    action_guide: 'ขออภัยในความไม่สะดวก',
+    is_active: true,
+    expires_at: '2026-12-05',
+    created_by: 'u_tl',
+    created_by_name: 'TL',
+    updated_by: 'u_tl',
+    updated_by_name: 'TL',
+    created_at: '2026-12-05T07:00:00.000Z',
+    updated_at: '2026-12-05T07:00:00.000Z',
+  },
+  {
+    id: 'ann_other_team',
+    title: 'เฉพาะทีม Call',
+    message: 'คู่สายสำรองเปิดใช้งานแล้ว',
+    severity: 'warning',
+    scope_team_id: 'call',
+    scope_team_name: 'Call',
+    reference_case_no: '',
+    action_guide: '',
+    is_active: true,
+    expires_at: '',
+    created_by: 'u_tl',
+    created_by_name: 'TL',
+    updated_by: 'u_tl',
+    updated_by_name: 'TL',
+    created_at: '2026-12-05T09:00:00.000Z',
+    updated_at: '2026-12-05T09:00:00.000Z',
+  },
+  {
+    id: 'ann_unpinned',
+    title: 'ปิดหมุดแล้ว',
+    message: 'ไม่ควรแสดง',
+    severity: 'critical',
+    scope_team_id: 'all',
+    scope_team_name: 'ทุกทีม',
+    reference_case_no: '',
+    action_guide: '',
+    is_active: false,
+    expires_at: '',
+    created_by: 'u_tl',
+    created_by_name: 'TL',
+    updated_by: 'u_tl',
+    updated_by_name: 'TL',
+    created_at: '2026-12-05T09:30:00.000Z',
+    updated_at: '2026-12-05T09:30:00.000Z',
+  },
+  {
+    id: 'ann_expired',
+    title: 'หมดอายุเมื่อวาน',
+    message: 'ไม่ควรแสดง',
+    severity: 'critical',
+    scope_team_id: 'all',
+    scope_team_name: 'ทุกทีม',
+    reference_case_no: '',
+    action_guide: '',
+    is_active: true,
+    expires_at: '2026-12-04',
+    created_by: 'u_tl',
+    created_by_name: 'TL',
+    updated_by: 'u_tl',
+    updated_by_name: 'TL',
+    created_at: '2026-12-04T09:30:00.000Z',
+    updated_at: '2026-12-04T09:30:00.000Z',
+  },
+];
+
+const lineVisible = filterVisibleAnnouncementsForUser(mockAnnouncements, 'line_oa', annBaseNow);
+assert.deepEqual(
+  lineVisible.map((a) => a.id),
+  ['ann_crit_line', 'ann_info_global']
 );
 
+const callVisible = filterVisibleAnnouncementsForUser(mockAnnouncements, 'call', annBaseNow);
+assert.deepEqual(
+  callVisible.map((a) => a.id),
+  ['ann_other_team', 'ann_info_global']
+);
 
+const managerSorted = sortAllAnnouncementsForManager(mockAnnouncements, annBaseNow);
+assert.equal(managerSorted[0].id, 'ann_crit_line');
+assert.equal(managerSorted.length, 5);
 
-
+console.log(
+  'Verified all Firestore rule invariants, partial-update guards, append-only activity audit logs, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, FAQ & Category rules, Team Announcement Banner rules, TL+ service guards, AttachmentImage diagnostics, upload classification, and Hybrid Instant FAQ engine.'
+);

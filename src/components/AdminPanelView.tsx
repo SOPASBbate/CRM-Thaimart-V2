@@ -6,6 +6,7 @@ import {
   EyeOff,
   KeyRound,
   Lock,
+  Megaphone,
   Plus,
   Send,
   Trash2,
@@ -31,11 +32,16 @@ import {
   WEBHOOK_EVENT_LABELS,
   WEBHOOK_PLATFORM_LABELS,
   deleteAdminTeamWebhook,
+  deleteAnnouncementWebhook,
   fetchAdminTeamWebhooks,
+  fetchAnnouncementWebhook,
   saveAdminTeamWebhook,
+  saveAnnouncementWebhook,
   testAdminTeamWebhook,
+  testAnnouncementWebhook,
 } from '../lib/webhookService.ts';
 import type {
+  AnnouncementWebhookConfig,
   CaseItem,
   Position,
   RoleLevel,
@@ -100,13 +106,31 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [whEvents, setWhEvents] = useState<WebhookEventType[]>([...DEFAULT_WEBHOOK_EVENTS]);
   const [whBusyTeamId, setWhBusyTeamId] = useState<string | null>(null);
 
+  // Dedicated Announcement Lark Webhook state (isolated from team case webhooks)
+  const [annWebhook, setAnnWebhook] = useState<AnnouncementWebhookConfig | null>(null);
+  const [editingAnnWebhook, setEditingAnnWebhook] = useState(false);
+  const [annWhChannelName, setAnnWhChannelName] = useState('กลุ่มประกาศทีม (Lark)');
+  const [annWhUrlInput, setAnnWhUrlInput] = useState('');
+  const [annWhSecretInput, setAnnWhSecretInput] = useState('');
+  const [annWhShowSecret, setAnnWhShowSecret] = useState(false);
+  const [annWhClearSecret, setAnnWhClearSecret] = useState(false);
+  const [annWhEnabled, setAnnWhEnabled] = useState(true);
+  const [annWhBusy, setAnnWhBusy] = useState(false);
+
   useEffect(() => {
     if (tab !== 'webhooks') return;
     let active = true;
     setLoadingWebhooks(true);
-    fetchAdminTeamWebhooks()
-      .then((list) => {
-        if (active) setWebhooks(list);
+    Promise.all([
+      fetchAdminTeamWebhooks(),
+      fetchAnnouncementWebhook().catch(() => null),
+    ])
+      .then(([list, annCfg]) => {
+        if (!active) return;
+        setWebhooks(list);
+        if (annCfg) {
+          setAnnWebhook(annCfg);
+        }
       })
       .catch((err) => {
         if (active) {
@@ -363,6 +387,101 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setError(err instanceof Error ? err.message : 'ไม่สามารถลบ Webhook ได้');
     } finally {
       setWhBusyTeamId(null);
+    }
+  };
+
+  const openEditAnnWebhook = () => {
+    setEditingWebhookTeamId(null);
+    setEditingAnnWebhook(true);
+    setAnnWhChannelName(annWebhook?.channel_name || 'กลุ่มประกาศทีม (Lark)');
+    setAnnWhUrlInput('');
+    setAnnWhSecretInput('');
+    setAnnWhShowSecret(false);
+    setAnnWhClearSecret(false);
+    setAnnWhEnabled(annWebhook?.has_webhook ? annWebhook.enabled : true);
+    setError(null);
+    setSuccessMsg(null);
+  };
+
+  const handleSaveAnnWebhook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccessMsg(null);
+    const trimmedUrl = annWhUrlInput.trim();
+    const trimmedSecret = annWhSecretInput.trim();
+    if (!annWebhook?.has_webhook && !trimmedUrl) {
+      setError('กรุณาระบุ Webhook URL สำหรับกลุ่มประกาศทีม (HTTPS)');
+      return;
+    }
+
+    setAnnWhBusy(true);
+    try {
+      const saved = await saveAnnouncementWebhook({
+        channel_name: annWhChannelName.trim() || 'กลุ่มประกาศทีม (Lark)',
+        ...(trimmedUrl ? { webhook_url: trimmedUrl } : {}),
+        ...(annWhClearSecret
+          ? { clear_secret: true }
+          : trimmedSecret
+            ? { signing_secret: trimmedSecret }
+            : {}),
+        enabled: annWhEnabled,
+      });
+      setAnnWebhook(saved);
+      setEditingAnnWebhook(false);
+      setAnnWhUrlInput('');
+      setAnnWhSecretInput('');
+      setAnnWhClearSecret(false);
+      setSuccessMsg('บันทึก Webhook สำหรับกลุ่มประกาศทีม (แยกจากเคส) เรียบร้อยแล้ว');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ไม่สามารถบันทึก Webhook ประกาศทีมได้');
+    } finally {
+      setAnnWhBusy(false);
+    }
+  };
+
+  const handleTestAnnWebhook = async () => {
+    setError(null);
+    setSuccessMsg(null);
+    setAnnWhBusy(true);
+    try {
+      const res = await testAnnouncementWebhook();
+      if (res.webhook) setAnnWebhook(res.webhook);
+      if (res.ok) {
+        setSuccessMsg('ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมสำเร็จแล้ว');
+      } else {
+        setError(res.error || 'ทดสอบส่งเข้ากลุ่มประกาศทีมไม่สำเร็จ');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้');
+    } finally {
+      setAnnWhBusy(false);
+    }
+  };
+
+  const handleDeleteAnnWebhook = async () => {
+    setError(null);
+    setSuccessMsg(null);
+    setAnnWhBusy(true);
+    try {
+      await deleteAnnouncementWebhook();
+      setAnnWebhook({
+        has_webhook: false,
+        channel_name: '',
+        masked_url: '',
+        platform: 'custom',
+        has_secret: false,
+        enabled: false,
+        last_status: null,
+        last_error: '',
+        last_sent_at: null,
+        updated_at: null,
+      });
+      setEditingAnnWebhook(false);
+      setSuccessMsg('ลบการเชื่อมต่อกลุ่มประกาศทีมเรียบร้อยแล้ว');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ไม่สามารถลบ Webhook ประกาศทีมได้');
+    } finally {
+      setAnnWhBusy(false);
     }
   };
 
@@ -880,6 +999,232 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             </div>
           ) : (
             <div className="space-y-4">
+              {/* Dedicated Announcement Webhook Channel (Separate from Case Webhooks) */}
+              <div className="bg-blue-50/40 border border-blue-200 rounded-xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Megaphone className="w-4 h-4 text-blue-700 shrink-0" />
+                      <span className="text-sm font-semibold text-slate-900">
+                        กลุ่มประกาศทีม (แยกต่างหากไม่เกี่ยวกับเคส)
+                      </span>
+                      {annWebhook?.has_webhook ? (
+                        <>
+                          <span
+                            className={`text-xs font-semibold ${
+                              annWebhook.enabled ? 'text-emerald-700' : 'text-slate-500'
+                            }`}
+                          >
+                            · {annWebhook.enabled ? 'เปิดใช้งาน' : 'ปิดชั่วคราว'}
+                          </span>
+                          {annWebhook.platform && (
+                            <span className="text-xs text-slate-600">
+                              · {WEBHOOK_PLATFORM_LABELS[annWebhook.platform] || annWebhook.platform}
+                            </span>
+                          )}
+                          {annWebhook.has_secret && (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-800">
+                              · <Lock className="w-3 h-3" /> Signing Secret
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="text-xs text-slate-500">· ยังไม่ได้เชื่อมต่อ</span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      ใช้รับเฉพาะข้อความจากเมนู <span className="font-semibold">ประกาศทีม</span> เท่านั้น เพื่อไม่ให้ปะปนกับห้องแจ้งเตือนเคส To-Do / SLA / Escalate
+                    </p>
+                    {annWebhook?.has_webhook && (
+                      <div className="space-y-1 pt-1">
+                        <div className="text-xs font-medium text-slate-700">
+                          ห้องอ้างอิง: {annWebhook.channel_name || 'กลุ่มประกาศทีม'}
+                        </div>
+                        <div className="font-mono text-xs text-slate-600 break-all">
+                          {annWebhook.masked_url}
+                        </div>
+                        {annWebhook.last_status && (
+                          <div className="flex items-center gap-1.5 text-xs pt-0.5">
+                            {annWebhook.last_status === 'success' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            ) : (
+                              <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                            )}
+                            <span
+                              className={
+                                annWebhook.last_status === 'success'
+                                  ? 'text-emerald-700'
+                                  : 'text-red-700'
+                              }
+                            >
+                              {annWebhook.last_status === 'success'
+                                ? 'ส่งล่าสุดสำเร็จ'
+                                : annWebhook.last_error || 'ส่งล่าสุดไม่สำเร็จ'}
+                            </span>
+                            {annWebhook.last_sent_at && (
+                              <span className="text-slate-400">
+                                · {formatThaiDateTime(annWebhook.last_sent_at)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={annWhBusy}
+                      onClick={() =>
+                        editingAnnWebhook ? setEditingAnnWebhook(false) : openEditAnnWebhook()
+                      }
+                      className="rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 px-3 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap cursor-pointer"
+                    >
+                      {editingAnnWebhook
+                        ? 'ปิดฟอร์ม'
+                        : annWebhook?.has_webhook
+                          ? 'แก้ไขกลุ่มประกาศ'
+                          : 'ตั้งค่ากลุ่มประกาศ'}
+                    </button>
+                    {annWebhook?.has_webhook && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={annWhBusy}
+                          onClick={() => void handleTestAnnWebhook()}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 disabled:opacity-60 px-3 py-1.5 text-xs font-medium text-blue-800 whitespace-nowrap cursor-pointer"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>{annWhBusy ? 'กำลังส่ง...' : 'ทดสอบส่ง'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={annWhBusy}
+                          onClick={() => void handleDeleteAnnWebhook()}
+                          aria-label="ลบ Webhook กลุ่มประกาศทีม"
+                          className="rounded-lg border border-red-200 bg-white hover:bg-red-50 disabled:opacity-60 p-1.5 text-red-700 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {editingAnnWebhook && (
+                  <form
+                    onSubmit={(e) => void handleSaveAnnWebhook(e)}
+                    className="border-t border-blue-200 pt-4 space-y-3"
+                  >
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          ชื่อห้องอ้างอิง
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={100}
+                          value={annWhChannelName}
+                          onChange={(e) => setAnnWhChannelName(e.target.value)}
+                          placeholder="เช่น กลุ่มประกาศ Team Operation"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                      <div className="md:col-span-2">
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Webhook URL ของกลุ่มประกาศทีม (HTTPS)
+                        </label>
+                        <input
+                          type="url"
+                          value={annWhUrlInput}
+                          onChange={(e) => setAnnWhUrlInput(e.target.value)}
+                          placeholder={
+                            annWebhook?.has_webhook
+                              ? 'เว้นว่างไว้หากใช้ URL เดิมที่บันทึกไว้ หรือวาง URL ใหม่เพื่อเปลี่ยน'
+                              : 'https://open.larksuite.com/open-apis/bot/v2/hook/...'
+                          }
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 font-mono focus:border-blue-600 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                          <KeyRound className="w-3.5 h-3.5 text-slate-500" />
+                          <span>Signing Secret สำหรับ Lark Bot (ไม่บังคับ)</span>
+                        </label>
+                        {annWebhook?.has_secret && (
+                          <label className="inline-flex items-center gap-1.5 text-xs text-red-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={annWhClearSecret}
+                              onChange={(e) => {
+                                setAnnWhClearSecret(e.target.checked);
+                                if (e.target.checked) setAnnWhSecretInput('');
+                              }}
+                              className="rounded border-slate-300 text-red-600 focus:ring-red-500"
+                            />
+                            <span>ล้าง Secret เดิมออก</span>
+                          </label>
+                        )}
+                      </div>
+                      <div className="relative">
+                        <input
+                          type={annWhShowSecret ? 'text' : 'password'}
+                          value={annWhSecretInput}
+                          disabled={annWhClearSecret}
+                          onChange={(e) => setAnnWhSecretInput(e.target.value)}
+                          placeholder={
+                            annWebhook?.has_secret
+                              ? 'บันทึก Secret ไว้แล้ว — เว้นว่างเพื่อใช้ค่าเดิม หรือกรอกใหม่เพื่อเปลี่ยน'
+                              : 'คัดลอก Secret จาก Lark Group Bot → Security Settings → Signature Verification'
+                          }
+                          className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 py-2 text-xs text-slate-900 font-mono focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setAnnWhShowSecret((v) => !v)}
+                          aria-label={annWhShowSecret ? 'ซ่อน Secret' : 'แสดง Secret'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          {annWhShowSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={annWhEnabled}
+                          onChange={(e) => setAnnWhEnabled(e.target.checked)}
+                          className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                        />
+                        <span>เปิดใช้งานการส่งประกาศเข้ากลุ่มนี้</span>
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingAnnWebhook(false)}
+                          className="rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-4 py-2 text-xs font-medium text-slate-700 cursor-pointer"
+                        >
+                          ยกเลิก
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={annWhBusy}
+                          className="rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 px-4 py-2 text-xs font-medium text-white cursor-pointer"
+                        >
+                          {annWhBusy ? 'กำลังบันทึก...' : 'บันทึกกลุ่มประกาศ'}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
+              </div>
+
               {teams.map((t) => {
                 const cfg = webhooks.find((w) => w.team_id === t.id);
                 const isEditing = editingWebhookTeamId === t.id;

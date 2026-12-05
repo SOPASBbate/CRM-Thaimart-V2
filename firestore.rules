@@ -290,6 +290,42 @@ service cloud.firestore {
         data.updated_at is timestamp;
     }
 
+    function isValidAnnouncementSeverity(severity) {
+      return severity in ['critical', 'warning', 'info'];
+    }
+
+    function isValidTeamAnnouncement(data, docId) {
+      return data.keys().hasAll([
+          'id', 'title', 'message', 'severity', 'scope_team_id', 'scope_team_name',
+          'reference_case_no', 'action_guide', 'is_active', 'expires_at',
+          'created_by', 'created_by_name', 'updated_by', 'updated_by_name',
+          'created_at', 'updated_at'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'title', 'message', 'severity', 'scope_team_id', 'scope_team_name',
+          'reference_case_no', 'action_guide', 'is_active', 'expires_at',
+          'created_by', 'created_by_name', 'updated_by', 'updated_by_name',
+          'created_at', 'updated_at'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == docId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 600 &&
+        isValidAnnouncementSeverity(data.severity) &&
+        isValidId(data.scope_team_id) &&
+        data.scope_team_name is string && data.scope_team_name.size() >= 1 && data.scope_team_name.size() <= 80 &&
+        data.reference_case_no is string && data.reference_case_no.size() <= 120 &&
+        data.action_guide is string && data.action_guide.size() <= 300 &&
+        data.is_active is bool &&
+        data.expires_at is string && data.expires_at.size() <= 64 &&
+        isValidId(data.created_by) &&
+        data.created_by_name is string && data.created_by_name.size() >= 1 && data.created_by_name.size() <= 120 &&
+        isValidId(data.updated_by) &&
+        data.updated_by_name is string && data.updated_by_name.size() >= 1 && data.updated_by_name.size() <= 120 &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
     function isMentionedOnCase(caseData) {
       return (
         ('mentioned_user_ids' in caseData &&
@@ -1377,6 +1413,36 @@ service cloud.firestore {
         incoming().updated_at == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'is_archived', 'updated_at']);
       allow delete: if (isAdmin() || isTL()) && isValidId(categoryId);
+    }
+
+    // Team Incident / Announcement Banners (read by scoped active staff; managed exclusively by TL & Admin)
+    match /team_announcements/{announcementId} {
+      allow get: if isActiveUser() && isValidId(announcementId) &&
+        (isAdmin() || isTL() || (existing().is_active == true && (existing().scope_team_id == 'all' || existing().scope_team_id == userDoc().team_id)));
+      allow list: if isActiveUser() &&
+        (isAdmin() || isTL() || (existing().is_active == true && (existing().scope_team_id == 'all' || existing().scope_team_id == userDoc().team_id)));
+      allow create: if (isAdmin() || isTL()) && isValidId(announcementId) &&
+        isValidTeamAnnouncement(incoming(), announcementId) &&
+        incoming().created_by == request.auth.uid &&
+        incoming().updated_by == request.auth.uid &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time &&
+        (incoming().scope_team_id == 'all' || exists(/databases/$(database)/documents/teams/$(incoming().scope_team_id)));
+      allow update: if (isAdmin() || isTL()) && isValidId(announcementId) &&
+        isValidTeamAnnouncement(incoming(), announcementId) &&
+        incoming().id == existing().id &&
+        incoming().created_by == existing().created_by &&
+        incoming().created_by_name == existing().created_by_name &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_by == request.auth.uid &&
+        incoming().updated_at == request.time &&
+        (incoming().scope_team_id == 'all' || exists(/databases/$(database)/documents/teams/$(incoming().scope_team_id))) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'message', 'severity', 'scope_team_id', 'scope_team_name',
+          'reference_case_no', 'action_guide', 'is_active', 'expires_at',
+          'updated_by', 'updated_by_name', 'updated_at'
+        ]);
+      allow delete: if (isAdmin() || isTL()) && isValidId(announcementId);
     }
   }
 }

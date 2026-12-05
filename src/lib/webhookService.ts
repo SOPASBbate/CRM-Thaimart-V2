@@ -1,5 +1,11 @@
 import { auth } from './firebase.ts';
-import type { TeamWebhookConfig, WebhookEventType, WebhookPlatform } from '../types.ts';
+import type {
+  AnnouncementSeverity,
+  AnnouncementWebhookConfig,
+  TeamWebhookConfig,
+  WebhookEventType,
+  WebhookPlatform,
+} from '../types.ts';
 
 export const DEFAULT_WEBHOOK_EVENTS: WebhookEventType[] = [
   'escalation',
@@ -204,4 +210,141 @@ export async function dispatchTeamWebhook(payload: {
     return { ok: false, sent: 0 };
   }
 }
+
+// ==================== DEDICATED ANNOUNCEMENT WEBHOOK (SEPARATE FROM CASE WEBHOOKS) ====================
+export async function fetchAnnouncementWebhook(): Promise<AnnouncementWebhookConfig> {
+  const headers = await getAuthHeaders();
+  const resp = await fetch('/api/announcements/webhook', { headers, redirect: 'manual' });
+  const data = await parseJsonResponse<{ webhook: AnnouncementWebhookConfig }>(
+    resp,
+    'ไม่สามารถโหลดการตั้งค่ากลุ่ม Lark สำหรับประกาศทีมได้'
+  );
+  return data.webhook;
+}
+
+export async function saveAnnouncementWebhook(payload: {
+  channel_name?: string;
+  webhook_url?: string;
+  signing_secret?: string;
+  clear_secret?: boolean;
+  enabled: boolean;
+}): Promise<AnnouncementWebhookConfig> {
+  const headers = await getAuthHeaders(true);
+  const resp = await fetch('/api/announcements/webhook', {
+    method: 'PUT',
+    redirect: 'manual',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonResponse<{ webhook: AnnouncementWebhookConfig }>(
+    resp,
+    'ไม่สามารถบันทึกการตั้งค่ากลุ่ม Lark สำหรับประกาศทีมได้'
+  );
+  return data.webhook;
+}
+
+export async function testAnnouncementWebhook(): Promise<{
+  ok: boolean;
+  error?: string;
+  webhook?: AnnouncementWebhookConfig;
+}> {
+  const headers = await getAuthHeaders();
+  const resp = await fetch('/api/announcements/webhook/test', {
+    method: 'POST',
+    redirect: 'manual',
+    headers,
+  });
+  if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+    return {
+      ok: false,
+      error: 'เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง',
+    };
+  }
+  const text = await resp.text();
+  try {
+    const data = JSON.parse(text || '{}') as {
+      ok?: boolean;
+      error?: string;
+      webhook?: AnnouncementWebhookConfig;
+    };
+    return {
+      ok: Boolean(data.ok && resp.ok),
+      error: data.error,
+      webhook: data.webhook,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: `ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้ (HTTP ${resp.status})`,
+    };
+  }
+}
+
+export async function deleteAnnouncementWebhook(): Promise<void> {
+  const headers = await getAuthHeaders();
+  const resp = await fetch('/api/announcements/webhook', {
+    method: 'DELETE',
+    redirect: 'manual',
+    headers,
+  });
+  await parseJsonResponse<{ ok?: boolean }>(
+    resp,
+    'ไม่สามารถลบการเชื่อมต่อกลุ่มประกาศทีมได้'
+  );
+}
+
+export async function dispatchAnnouncementWebhook(payload: {
+  announcementId?: string;
+  title: string;
+  message: string;
+  severity: AnnouncementSeverity;
+  scopeTeamName: string;
+  referenceCaseNo?: string;
+  referenceCaseUrl?: string;
+  actionGuide?: string;
+  expiresAt?: string;
+  actorName?: string;
+}): Promise<{
+  ok: boolean;
+  sent: boolean;
+  skippedReason?: 'not_configured' | 'disabled';
+  error?: string;
+}> {
+  try {
+    const headers = await getAuthHeaders(true);
+    const resp = await fetch('/api/announcements/webhook/dispatch', {
+      method: 'POST',
+      redirect: 'manual',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
+      return {
+        ok: false,
+        sent: false,
+        error: 'เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง',
+      };
+    }
+    const text = await resp.text();
+    const data = JSON.parse(text || '{}') as {
+      ok?: boolean;
+      sent?: boolean;
+      skippedReason?: 'not_configured' | 'disabled';
+      error?: string;
+    };
+    return {
+      ok: Boolean(data.ok && resp.ok),
+      sent: Boolean(data.sent),
+      skippedReason: data.skippedReason,
+      error: data.error,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      sent: false,
+      error: err instanceof Error ? err.message : 'ไม่สามารถส่งประกาศเข้ากลุ่ม Lark ได้',
+    };
+  }
+}
+
 

@@ -389,3 +389,36 @@ export interface FaqAiAssistResponse {
   unverifiedTopics: string[];
 }
 
+export type AnnouncementSeverity = 'critical' | 'warning' | 'info';
+
+export interface TeamAnnouncement {
+  id: string;
+  title: string;
+  message: string;
+  severity: AnnouncementSeverity;
+  scope_team_id: string;
+  scope_team_name: string;
+  reference_case_no: string;
+  action_guide: string;
+  is_active: boolean;
+  expires_at: string;
+  created_by: string;
+  created_by_name: string;
+  updated_by: string;
+  updated_by_name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AnnouncementWebhookConfig {
+  has_webhook: boolean;
+  channel_name: string;
+  masked_url: string;
+  platform?: WebhookPlatform;
+  has_secret?: boolean;
+  enabled: boolean;
+  last_status: 'success' | 'error' | null;
+  last_error: string;
+  last_sent_at: string | null;
+  updated_at: string | null;
+}

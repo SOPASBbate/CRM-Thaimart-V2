@@ -1313,6 +1313,107 @@
         "changes",
         "created_at"
       ]
+    },
+    "TeamAnnouncement": {
+      "title": "TeamAnnouncement",
+      "description": "Pinned team or global incident/announcement banner managed by Admin/TL and shown at the top of the workspace for active staff.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["critical", "warning", "info"]
+        },
+        "scope_team_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scope_team_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "reference_case_no": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "action_guide": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "is_active": {
+          "type": "boolean"
+        },
+        "expires_at": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "created_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "created_by_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updated_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updated_by_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "message",
+        "severity",
+        "scope_team_id",
+        "scope_team_name",
+        "reference_case_no",
+        "action_guide",
+        "is_active",
+        "expires_at",
+        "created_by",
+        "created_by_name",
+        "updated_by",
+        "updated_by_name",
+        "created_at",
+        "updated_at"
+      ]
     }
   },
   "firestore": {
@@ -1387,6 +1488,10 @@
     "/faq_categories/{categoryId}": {
       "schema": { "$ref": "#/entities/FaqCategory" },
       "description": "Managed FAQ categories created and deleted exclusively by TL and Admin roles."
+    },
+    "/team_announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/TeamAnnouncement" },
+      "description": "Pinned team or global incident/announcement banners managed exclusively by TL and Admin roles."
     }
   }
 }
