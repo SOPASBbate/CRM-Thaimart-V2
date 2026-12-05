@@ -2048,7 +2048,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                       <div>
                         <div className="flex items-center justify-between gap-2 mb-1.5">
                           <label htmlFor="case-url" className="block text-sm font-medium text-slate-700">
-                            ลิงก์เคส (URL) {(isNew || Boolean(caseUrl.trim())) && <span className="text-red-600">*</span>}
+                            ลิงก์เคส (URL) <span className="text-xs font-normal text-slate-400">(ไม่บังคับ)</span>
                           </label>
                           {getSafeCaseUrl(caseUrl) && (
                             <a
@@ -2066,10 +2066,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                           id="case-url"
                           type="text"
                           inputMode="url"
-                          required={isNew}
                           value={caseUrl}
                           onChange={(e) => setCaseUrl(e.target.value)}
-                          placeholder="https://... (วางลิงก์ URL ของเคส)"
+                          placeholder="https://... (ถ้ามี — หากกรอกจะกดเปิดจากเลขเคสได้)"
                           className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                         />
                       </div>

@@ -207,6 +207,14 @@ assert.deepEqual(resolveCaseLinkDisplay('CASE-99', 'https://crm.example.com/case
   label: 'CASE-99',
   url: 'https://crm.example.com/case/99',
 });
+assert.deepEqual(resolveCaseLinkDisplay('CASE-100', ''), {
+  label: 'CASE-100',
+  url: null,
+});
+assert.deepEqual(resolveCaseLinkDisplay('CASE-101', undefined), {
+  label: 'CASE-101',
+  url: null,
+});
 
 // Verify firestoreService enforces authoritative auth & server profile on critical mutations
 const serviceSource = fs.readFileSync('src/lib/firestoreService.ts', 'utf8');

@@ -1149,7 +1149,7 @@ export async function createCaseDoc(
   input: {
     id?: string;
     case_no: string;
-    case_url: string;
+    case_url?: string;
     shop_id?: string;
     issue_summary: string;
     details: string;
@@ -1160,19 +1160,23 @@ export async function createCaseDoc(
   existingCases: CaseItem[]
 ): Promise<void> {
   const caseNo = input.case_no.trim().slice(0, MAX_CASE_LINK_LENGTH);
-  const rawCaseUrl = input.case_url.trim().slice(0, MAX_CASE_LINK_LENGTH);
+  const rawCaseUrl = (input.case_url ?? '').trim().slice(0, MAX_CASE_LINK_LENGTH);
   const shopId = (input.shop_id ?? '').trim().slice(0, 64);
   const issueSummary = input.issue_summary.trim().slice(0, 300);
   const details = input.details.trim().slice(0, 4000);
   const attachments = sanitizeAttachments(input.attachments);
 
-  if (!caseNo || !rawCaseUrl || !issueSummary || !input.sla_due_at) {
-    throw new Error('กรุณากรอกเลขเคส, ลิงก์เคส, รายละเอียดปัญหา และวันครบกำหนด SLA ให้ครบถ้วน');
+  if (!caseNo || !issueSummary || !input.sla_due_at) {
+    throw new Error('กรุณากรอกเลขเคส, รายละเอียดปัญหา และวันครบกำหนด SLA ให้ครบถ้วน');
   }
 
-  const caseUrl = normalizeCaseUrl(rawCaseUrl);
-  if (!caseUrl) {
-    throw new Error('กรุณาระบุลิงก์เคส (URL) ที่ถูกต้อง โดยขึ้นต้นด้วย https:// หรือ http:// (ไม่เกิน 1,000 ตัวอักษร)');
+  let caseUrl = '';
+  if (rawCaseUrl) {
+    const normalizedUrl = normalizeCaseUrl(rawCaseUrl);
+    if (!normalizedUrl) {
+      throw new Error('กรุณาระบุลิงก์เคส (URL) ที่ถูกต้อง โดยขึ้นต้นด้วย https:// หรือ http:// (ไม่เกิน 1,000 ตัวอักษร)');
+    }
+    caseUrl = normalizedUrl;
   }
 
   if (existingCases.some((c) => c.case_no.toLowerCase() === caseNo.toLowerCase())) {
