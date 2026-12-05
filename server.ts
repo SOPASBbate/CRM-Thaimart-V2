@@ -587,20 +587,82 @@ function sanitizeFileName(rawHeader: string | undefined): string {
   return cleaned || 'attachment';
 }
 
+function normalizeMimeAlias(mime: string): string {
+  if (mime === 'image/x-png') return 'image/png';
+  if (mime === 'image/pjpeg') return 'image/jpeg';
+  return mime;
+}
+
+function sniffImageMimeFromBuffer(buf: Buffer): string | null {
+  if (buf.length < 4) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // GIF: GIF87a / GIF89a
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  // BMP: BM
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  return null;
+}
+
 function resolveMimeAndKind(
   fileName: string,
-  rawMimeHeader: string | undefined
+  rawMimeHeader: string | undefined,
+  headerBytes?: Buffer
 ): { mimeType: string; kind: 'image' | 'video' | 'file' } {
-  const cleanedRaw = String(rawMimeHeader ?? '')
-    .split(';')[0]
-    .trim()
-    .toLowerCase()
-    .slice(0, 128);
+  const cleanedRaw = normalizeMimeAlias(
+    String(rawMimeHeader ?? '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase()
+      .slice(0, 128)
+  );
   const ext = path.extname(fileName).toLowerCase();
 
   let mimeType = cleanedRaw;
   if (!mimeType || mimeType === 'application/octet-stream' || mimeType === 'binary/octet-stream') {
-    mimeType = EXT_MIME_MAP[ext] ?? 'application/octet-stream';
+    mimeType = EXT_MIME_MAP[ext] ?? (headerBytes ? sniffImageMimeFromBuffer(headerBytes) : null) ?? 'application/octet-stream';
   }
   if (!mimeType) {
     mimeType = 'application/octet-stream';
@@ -621,7 +683,7 @@ function resolveMimeAndKind(
 }
 
 function safeContentDisposition(type: 'inline' | 'attachment', filename: string): string {
-  const asciiFallback = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'file';
+  const asciiFallback = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\;]/g, '_') || 'file';
   return `${type}; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
 }
 
@@ -632,10 +694,14 @@ function isConfinedPath(baseDir: string, targetPath: string): boolean {
 }
 
 function resolveWritableDataDir(): string {
-  const candidates = [
-    path.resolve(process.cwd(), '.data'),
-    path.join(os.tmpdir(), 'crm-desk-data'),
-  ];
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = Array.from(
+    new Set([
+      path.resolve(process.cwd(), '.data'),
+      path.resolve(moduleDir, '.data'),
+      path.join(os.tmpdir(), 'crm-desk-data'),
+    ])
+  );
   for (const dir of candidates) {
     try {
       fs.mkdirSync(path.join(dir, 'attachments'), { recursive: true });
@@ -938,25 +1004,26 @@ export async function createAppServer(
         ? [
             'ช่องทางและโทนภาษา: ตอบผ่าน Comment ออฟฟิเชียลของบริษัท (คอมเมนต์หน้าโพสต์/เพจ/โซเชียลสาธารณะ)',
             '- ใช้ภาษาที่สุภาพ น่าเชื่อถือ กระชับ ชัดเจน และเป็นมิตรต่อสายตาสาธารณะ',
-            '- ห้ามขอข้อมูลส่วนตัวที่ละเอียดอ่อน (เช่น เบอร์โทร อีเมล เลขบัตร สลิป หรือที่อยู่) ในพื้นที่คอมเมนต์สาธารณะเด็ดขาด หากต้องตรวจสอบเคสเฉพาะบุคคลให้เชิญลูกค้าทักแชทหาแอดมินอย่างสุภาพ (เช่น "ทักแชทหาแอดมินได้เลยนะคะ")',
+            '- ห้ามขอข้อมูลส่วนตัวที่ละเอียดอ่อน (เช่น เบอร์โทร อีเมล เลขบัตร สลิป หรือที่อยู่) ในพื้นที่คอมเมนต์สาธารณะเด็ดขาด หากต้องตรวจสอบเคสเฉพาะบุคคลให้เชิญลูกค้าทักแชทหาแอดมินอย่างสั้นกระชับ (เช่น "ทักแชทหาแอดมินได้เลยนะคะ")',
           ].join('\n')
         : [
             'ช่องทางและโทนภาษา: ตอบผ่าน Chat ออฟฟิเชียลของบริษัท (LINE OA / Inbox / Live Chat)',
-            '- ใช้ภาษาที่สุภาพ อบอุ่น ใส่ใจ และน่าเชื่อถือในนามแอดมินของบริษัท',
-            '- จัดย่อหน้าสั้นหรือแบ่งบรรทัดให้อ่านง่ายบนจอมือถือ และสามารถสอบถามเลขออเดอร์หรือรายละเอียดเพิ่มเติมในแชทเพื่อให้แอดมินช่วยตรวจสอบต่อได้ทันที',
+            '- ใช้ภาษาที่สุภาพ อบอุ่น กระชับ ตรงประเด็น และน่าเชื่อถือในนามแอดมิน',
+            '- จัดย่อหน้าสั้นให้อ่านง่ายบนจอมือถือ โดยตอบเข้าเนื้อหาทันที',
           ].join('\n');
 
     const personaRules = [
-      'กติกาสรรพนามและคำลงท้าย (บังคับใช้ทุกคำตอบ):',
-      '- เรียกแทนตัวเองและบริษัทว่า "แอดมิน" เสมอ (เช่น "สวัสดีค่ะ แอดมินขออนุญาตแจ้งรายละเอียด...", "แจ้งแอดมินได้เลยนะคะ") ห้ามใช้คำว่า "ทางบริษัท", "บริษัท", "ทางเรา", "เรา", "เจ้าหน้าที่" หรือ "ผม/ดิฉัน" แทนตัวเอง แม้ข้อความต้นฉบับใน FAQ จะใช้คำเหล่านั้นก็ตาม',
+      'กติกาสรรพนาม คำลงท้าย และรูปแบบข้อความ (บังคับใช้ทุกคำตอบ):',
+      '- ตอบเข้าเนื้อหาหลักทันทีโดยปรับคำและเรียบเรียงประโยคใหม่ให้คงความหมายเดิม 100% (ห้ามเติมคำทักทายเปิดหัวสำเร็จรูป เช่น "สวัสดีค่ะ ขอบคุณที่ติดต่อสอบถามเข้ามานะคะ แอดมินขอแจ้งข้อมูลดังนี้ค่ะ" และห้ามเติมประโยคปิดท้ายยืดเยื้อ เช่น "ถ้ามีข้อมูลเพิ่มเติมหรือต้องการให้แอดมินช่วยเช็กเคสต่อ แจ้งแอดมินในแชทได้ตลอดเลยนะคะ")',
+      '- หากต้องเอ่ยถึงผู้ให้บริการ ให้ใช้คำว่า "แอดมิน" เสมอ ห้ามใช้ "ทางบริษัท", "บริษัท", "ทางเรา", "เรา", "เจ้าหน้าที่" หรือ "ผม/ดิฉัน"',
       '- ใช้คำลงท้ายสุภาพว่า "ค่ะ" / "นะคะ" เท่านั้น ห้ามใช้ "ครับ" หรือ "ครับ/ค่ะ" ในคำตอบโดยเด็ดขาด',
     ].join('\n');
 
     const variationAngles = [
-      'ขึ้นต้นด้วยการทักทายรับทราบเรื่องอย่างสุภาพแล้วจึงเข้าสู่คำอธิบายหลัก',
-      'ขึ้นต้นด้วยคำตอบสรุปชัดเจนทันที แล้วค่อยขยายขั้นตอนหรือเงื่อนไขประกอบ',
-      'ใช้ภาษาที่ลื่นไหลเป็นลำดับขั้น (ขั้นแรก/ถัดมา หรือข้อย่อยอ่านง่าย) และเปลี่ยนคำเชื่อมให้ดูเป็นธรรมชาติ',
-      'ปรับโครงสร้างประโยคและคำศัพท์ทดแทนให้ต่างจากข้อความต้นฉบับโดยรักษาความหมายเดิม 100%',
+      'เริ่มด้วยสาระสำคัญของคำตอบทันที แล้วเรียบเรียงรายละเอียดประกอบให้กระชับชัดเจน',
+      'ปรับเปลี่ยนคำกริยา คำเชื่อม และโครงสร้างประโยคใหม่ทั้งหมดโดยไม่เติมบทนำหรือบทปิด',
+      'จัดลำดับข้อความเป็นประโยคสั้นอ่านง่าย โดยเปลี่ยนสำนวนให้ต่างจากต้นฉบับและรักษาความหมายเดิม 100%',
+      'ใช้ภาษาที่เป็นธรรมชาติ กระชับ ตรงประเด็น และปรับคำใหม่ให้ไม่ซ้ำร่างเดิม',
     ];
     const selectedAngle = variationAngles[Math.abs(input.variationSeed) % variationAngles.length];
 
@@ -1848,6 +1915,7 @@ export async function createAppServer(
 
       let outFd: number | null = null;
       let totalWritten = 0;
+      let headerProbe = Buffer.alloc(0);
 
       try {
         outFd = fs.openSync(storagePath, 'w');
@@ -1857,6 +1925,9 @@ export async function createAppServer(
             throw new Error(`Missing chunk ${i}`);
           }
           const chunkBuf = fs.readFileSync(chunkPath);
+          if (i === 0) {
+            headerProbe = chunkBuf.subarray(0, 16);
+          }
           totalWritten += chunkBuf.length;
           if (totalWritten > MAX_UPLOAD_BYTES) {
             throw new Error('File exceeds maximum allowed size');
@@ -1870,14 +1941,19 @@ export async function createAppServer(
           throw new Error(`Size mismatch: expected ${session.totalSize}, got ${totalWritten}`);
         }
 
+        const resolvedFinal =
+          session.mimeType === 'application/octet-stream'
+            ? resolveMimeAndKind(session.fileName, session.mimeType, headerProbe)
+            : { mimeType: session.mimeType, kind: session.kind };
+
         insertStmt.run(
           id,
           session.caseId,
           session.uid,
           session.fileName,
-          session.mimeType,
+          resolvedFinal.mimeType,
           totalWritten,
-          session.kind,
+          resolvedFinal.kind,
           storageFilename,
           accessToken,
           new Date().toISOString()
@@ -1888,9 +1964,9 @@ export async function createAppServer(
         res.status(201).json({
           id,
           name: session.fileName,
-          mime_type: session.mimeType,
+          mime_type: resolvedFinal.mimeType,
           size_bytes: totalWritten,
-          kind: session.kind,
+          kind: resolvedFinal.kind,
           url: `/api/attachments/${encodeURIComponent(session.caseId)}/${encodeURIComponent(id)}?token=${accessToken}`,
         });
       } catch (err) {
@@ -1944,7 +2020,11 @@ export async function createAppServer(
       }
 
       const fileName = sanitizeFileName(req.header('x-file-name'));
-      const { mimeType, kind } = resolveMimeAndKind(fileName, req.header('content-type'));
+      const { mimeType, kind } = resolveMimeAndKind(
+        fileName,
+        req.header('content-type'),
+        req.body.subarray(0, 16)
+      );
 
       const id = crypto.randomUUID();
       const accessToken = crypto.randomBytes(24).toString('hex');
@@ -2024,17 +2104,22 @@ export async function createAppServer(
     }
 
     const forceDownload = req.query.download === '1';
-    const allowInline = !forceDownload && SAFE_INLINE_MIMES.has(row.mime_type);
+    const normalizedMime = normalizeMimeAlias(String(row.mime_type || '').toLowerCase());
+    const allowInline = !forceDownload && SAFE_INLINE_MIMES.has(normalizedMime);
     const disposition = safeContentDisposition(
       allowInline ? 'inline' : 'attachment',
       row.original_name
     );
 
-    res.setHeader('Content-Type', row.mime_type);
+    res.setHeader('Content-Type', normalizedMime || 'application/octet-stream');
     res.setHeader('Content-Disposition', disposition);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=3600');
-    res.sendFile(filePath, { dotfiles: 'allow' });
+    res.sendFile(filePath, { dotfiles: 'allow', cacheControl: false }, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).send('Attachment file missing');
+      }
+    });
   });
 
   // Delete attachment (when owner, TL/Admin deletes note or removes unsaved/removed attachment)

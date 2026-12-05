@@ -24,8 +24,8 @@ import {
   Users,
   Video,
   X,
-  ZoomIn,
 } from 'lucide-react';
+import { AttachmentImage } from './AttachmentImage.tsx';
 import {
   deleteServerAttachment,
   formatFileSize,
@@ -1641,39 +1641,12 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                 key={att.id}
                 className="group relative rounded-lg border border-slate-200 bg-slate-50 overflow-hidden"
               >
-                {mediaFallbackIds[att.id] ? (
-                  <a
-                    href={getAttachmentDownloadUrl(att)}
-                    download={att.name}
-                    className="flex flex-col items-center justify-center h-36 px-3 text-center gap-1.5 text-xs text-slate-600 hover:bg-slate-100"
-                  >
-                    <ImageIcon className="w-6 h-6 text-slate-400" />
-                    <span>เบราว์เซอร์ไม่รองรับการแสดงตัวอย่างไฟล์ภาพนี้ คลิกเพื่อดาวน์โหลด</span>
-                  </a>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setPreviewImage(att)}
-                    className="block w-full text-left cursor-pointer focus:outline-none"
-                    title={`คลิกเพื่อดูภาพขนาดเต็ม: ${att.name}`}
-                  >
-                    <img
-                      src={att.url}
-                      alt={att.name}
-                      loading="lazy"
-                      onError={() =>
-                        setMediaFallbackIds((prev) => ({
-                          ...prev,
-                          [att.id]: true,
-                        }))
-                      }
-                      className="w-full h-36 object-cover transition-transform duration-200 group-hover:scale-[1.02]"
-                    />
-                    <span className="absolute top-2 right-2 rounded-md bg-slate-900/65 p-1 text-white opacity-0 group-hover:opacity-100 transition-opacity">
-                      <ZoomIn className="w-3.5 h-3.5" />
-                    </span>
-                  </button>
-                )}
+                <AttachmentImage
+                  attachment={att}
+                  variant="gallery"
+                  onOpenPreview={() => setPreviewImage(att)}
+                  className="w-full h-36 object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                />
                 <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-white border-t border-slate-200 text-[11px]">
                   <span className="inline-flex items-center gap-1 text-slate-700 truncate">
                     <ImageIcon className="w-3 h-3 text-blue-600 shrink-0" />
@@ -2261,9 +2234,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                                           title={`คลิกเพื่อดูภาพ: ${att.name}`}
                                           className="shrink-0 cursor-pointer"
                                         >
-                                          <img
-                                            src={att.url}
-                                            alt={att.name}
+                                          <AttachmentImage
+                                            attachment={att}
+                                            variant="thumb"
                                             className="w-10 h-10 rounded object-cover border border-slate-200"
                                           />
                                         </button>
@@ -3059,9 +3032,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                             >
                               <div className="flex items-center gap-2.5 min-w-0">
                                 {att.kind === 'image' ? (
-                                  <img
-                                    src={att.url}
-                                    alt={att.name}
+                                  <AttachmentImage
+                                    attachment={att}
+                                    variant="thumb"
                                     className="w-10 h-10 rounded object-cover border border-slate-200 shrink-0"
                                   />
                                 ) : att.kind === 'video' ? (
@@ -3423,9 +3396,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                                         >
                                           <div className="flex items-center gap-2 min-w-0">
                                             {att.kind === 'image' ? (
-                                              <img
-                                                src={att.url}
-                                                alt={att.name}
+                                              <AttachmentImage
+                                                attachment={att}
+                                                variant="thumb"
                                                 className="w-9 h-9 rounded object-cover border border-slate-200 shrink-0"
                                               />
                                             ) : att.kind === 'video' ? (
@@ -3830,9 +3803,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
               </div>
             </div>
             <div className="bg-slate-950 flex items-center justify-center p-2 overflow-auto">
-              <img
-                src={previewImage.url}
-                alt={previewImage.name}
+              <AttachmentImage
+                attachment={previewImage}
+                variant="lightbox"
                 className="max-h-[75vh] max-w-full object-contain rounded"
               />
             </div>

@@ -235,8 +235,65 @@ try {
 
   const goodGetRes = await originalFetch(`${baseUrl}${uploaded.url}`);
   assert.equal(goodGetRes.status, 200);
+  assert.equal(goodGetRes.headers.get('content-type'), 'image/png');
+  assert.match(String(goodGetRes.headers.get('content-disposition') ?? ''), /^inline;/);
+  assert.equal(goodGetRes.headers.get('cache-control'), 'private, max-age=3600');
   const downloadedBuf = Buffer.from(await goodGetRes.arrayBuffer());
   assert.equal(downloadedBuf.length, 8);
+
+  // Magic-byte PNG sniffing when filename has no extension and Content-Type is octet-stream
+  const sniffedPngRes = await originalFetch(`${baseUrl}/api/attachments`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer token-agent',
+      'x-case-id': 'case_alpha',
+      'x-file-name': 'clipboard-blob',
+      'Content-Type': 'application/octet-stream',
+    },
+    body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]),
+  });
+  assert.equal(sniffedPngRes.status, 201);
+  const sniffedJson = (await sniffedPngRes.json()) as {
+    id: string;
+    kind: string;
+    mime_type: string;
+    url: string;
+  };
+  assert.equal(sniffedJson.kind, 'image');
+  assert.equal(sniffedJson.mime_type, 'image/png');
+  const sniffedGetRes = await originalFetch(`${baseUrl}${sniffedJson.url}`);
+  assert.equal(sniffedGetRes.status, 200);
+  assert.equal(sniffedGetRes.headers.get('content-type'), 'image/png');
+  assert.match(String(sniffedGetRes.headers.get('content-disposition') ?? ''), /^inline;/);
+  await originalFetch(`${baseUrl}/api/attachments/case_alpha/${sniffedJson.id}`, {
+    method: 'DELETE',
+    headers: { Authorization: 'Bearer token-agent' },
+  });
+
+  // Legacy image/x-png alias normalization
+  const legacyMimeRes = await originalFetch(`${baseUrl}/api/attachments`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer token-agent',
+      'x-case-id': 'case_alpha',
+      'x-file-name': 'image.png',
+      'Content-Type': 'image/x-png',
+    },
+    body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  });
+  assert.equal(legacyMimeRes.status, 201);
+  const legacyJson = (await legacyMimeRes.json()) as {
+    id: string;
+    kind: string;
+    mime_type: string;
+    url: string;
+  };
+  assert.equal(legacyJson.kind, 'image');
+  assert.equal(legacyJson.mime_type, 'image/png');
+  await originalFetch(`${baseUrl}/api/attachments/case_alpha/${legacyJson.id}`, {
+    method: 'DELETE',
+    headers: { Authorization: 'Bearer token-agent' },
+  });
 
   // Chunked upload lifecycle
   const chunkPayload = Buffer.from('chunk-part-A-chunk-part-B', 'utf8');

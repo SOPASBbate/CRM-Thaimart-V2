@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import { classifyAttachmentFetchFailure } from './src/components/AttachmentImage.tsx';
 
 const rulesSource = fs.readFileSync('firestore.rules', 'utf8');
 
@@ -336,15 +337,94 @@ assert.match(serviceSource, /createFaqDoc[\s\S]*?requireTlOrAdminUser\(currentUs
 assert.match(serviceSource, /updateFaqDoc[\s\S]*?requireTlOrAdminUser\(currentUser\)/);
 assert.match(serviceSource, /deleteFaqDoc[\s\S]*?requireTlOrAdminUser\(currentUser\)/);
 
-import { parseFaqCategoriesInput } from './src/lib/faqService.ts';
+import { parseFaqCategoriesInput, STARTER_FAQ_SEEDS } from './src/lib/faqService.ts';
+import { buildInstantFaqAssist, enforceOfficialAdminThaiPersona } from './src/lib/instantFaq.ts';
 assert.deepEqual(parseFaqCategoriesInput('การชำระเงิน, จัดส่ง\nการชำระเงิน, เคลมสินค้า'), [
   'การชำระเงิน',
   'จัดส่ง',
   'เคลมสินค้า',
 ]);
 
+// Verify Hybrid Instant FAQ engine (free unlimited local matching + Chat/Comment official tone)
+const testFaqs = STARTER_FAQ_SEEDS.map((seed, idx) => ({
+  id: `faq_${idx + 1}`,
+  ...seed,
+  is_archived: false,
+  created_by: 'tl_1',
+  created_by_name: 'TL',
+  updated_by: 'tl_1',
+  updated_by_name: 'TL',
+  created_at: '2026-12-01T00:00:00.000Z',
+  updated_at: '2026-12-01T00:00:00.000Z',
+}));
+
+const instantRefundChat = buildInstantFaqAssist({
+  mode: 'search_and_answer',
+  customerQuery: 'ยกเลิกออเดอร์แล้วได้เงินคืนกี่วันครับ',
+  tone: 'official_chat',
+  variationSeed: 1,
+  faqs: testFaqs,
+});
+assert.equal(instantRefundChat.source, 'instant_free');
+assert.ok(instantRefundChat.matchedFaqIds.includes('faq_1'));
+assert.match(instantRefundChat.replyText, /ค่ะ|นะคะ/);
+assert.doesNotMatch(instantRefundChat.replyText, /ครับ/);
+assert.doesNotMatch(instantRefundChat.replyText, /สวัสดีค่ะ|ขอบคุณที่ติดต่อสอบถาม|แจ้งแอดมินในแชทได้ตลอด/);
+assert.match(instantRefundChat.replyText, /3-5 วันทำการ/);
+assert.notEqual(instantRefundChat.replyText, testFaqs[0].master_answer);
+
+const instantRefundChatAlt = buildInstantFaqAssist({
+  mode: 'search_and_answer',
+  customerQuery: 'ยกเลิกออเดอร์แล้วได้เงินคืนกี่วันครับ',
+  tone: 'official_chat',
+  variationSeed: 2,
+  faqs: testFaqs,
+});
+assert.notEqual(instantRefundChatAlt.replyText, instantRefundChat.replyText);
+
+const instantMultiTopicComment = buildInstantFaqAssist({
+  mode: 'search_and_answer',
+  customerQuery: 'ยกเลิกออเดอร์ได้เงินคืนกี่วัน แล้วขอใบกำกับภาษีย้อนหลังได้ไหม',
+  tone: 'official_comment',
+  variationSeed: 2,
+  faqs: testFaqs,
+});
+assert.ok(instantMultiTopicComment.matchedFaqIds.includes('faq_1'));
+assert.ok(instantMultiTopicComment.matchedFaqIds.includes('faq_3'));
+assert.equal(instantMultiTopicComment.matchedFaqIds.length, 2);
+assert.match(instantMultiTopicComment.replyText, /ทักแชท|Inbox/);
+assert.doesNotMatch(instantMultiTopicComment.replyText, /ครับ/);
+assert.doesNotMatch(instantMultiTopicComment.replyText, /สวัสดีค่ะ|ขอบคุณที่ติดต่อสอบถาม/);
+
+const instantNoMatch = buildInstantFaqAssist({
+  mode: 'search_and_answer',
+  customerQuery: 'เครื่องรูดบัตร EDC เสียบสาย LAN แล้วไฟกระพริบสีส้มต้องตั้งค่า IP อย่างไร',
+  tone: 'official_chat',
+  variationSeed: 1,
+  faqs: testFaqs,
+});
+assert.equal(instantNoMatch.confidence, 'none');
+assert.equal(instantNoMatch.matchedFaqIds.length, 0);
+assert.equal(instantNoMatch.replyText, '');
+assert.equal(instantNoMatch.hasUnverifiedInfo, true);
+
+const personaCleaned = enforceOfficialAdminThaiPersona(
+  'ทางบริษัทและเจ้าหน้าที่ขอแจ้งให้ทราบนะครับว่าผมกำลังตรวจสอบให้อยู่ครับ/ค่ะ'
+);
+assert.doesNotMatch(personaCleaned, /ครับ/);
+assert.doesNotMatch(personaCleaned, /ทางบริษัท|เจ้าหน้าที่|ผม/);
+assert.match(personaCleaned, /แอดมิน/);
+
+assert.equal(classifyAttachmentFetchFailure(404, 'text/plain'), 'missing');
+assert.equal(classifyAttachmentFetchFailure(403, 'text/html'), 'forbidden');
+assert.equal(classifyAttachmentFetchFailure(401, 'application/json'), 'forbidden');
+assert.equal(classifyAttachmentFetchFailure(200, 'text/html; charset=utf-8'), 'forbidden');
+assert.equal(classifyAttachmentFetchFailure(200, 'image/heic'), 'unsupported');
+assert.equal(classifyAttachmentFetchFailure(502, 'text/html'), 'network');
+assert.match(caseModalSource, /<AttachmentImage[\s\S]*variant="gallery"/);
+
 console.log(
-  'Verified all Firestore rule invariants, partial-update guards, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, FAQ & Category rules, and TL+ service guards.'
+  'Verified all Firestore rule invariants, partial-update guards, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, FAQ & Category rules, TL+ service guards, AttachmentImage diagnostics, and Hybrid Instant FAQ engine.'
 );
 
 

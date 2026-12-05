@@ -19,6 +19,7 @@ import {
   Trash2,
   Wand2,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   DEFAULT_FAQ_CATEGORIES,
@@ -28,6 +29,7 @@ import {
   requestFaqAiAssist,
   STARTER_FAQ_SEEDS,
 } from '../lib/faqService.ts';
+import { buildInstantFaqAssist, type FaqAssistSource } from '../lib/instantFaq.ts';
 import {
   createFaqCategoriesBatchDoc,
   createFaqDoc,
@@ -76,7 +78,7 @@ export const FaqView: React.FC<FaqViewProps> = ({
   const [seedingSamples, setSeedingSamples] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // AI Assistant state
+  // Hybrid Instant FAQ + AI Assistant state
   const [customerQuery, setCustomerQuery] = useState('');
   const [selectedFaqForAi, setSelectedFaqForAi] = useState<FaqItem | null>(null);
   const [tone, setTone] = useState<FaqTone>('official_chat');
@@ -84,6 +86,14 @@ export const FaqView: React.FC<FaqViewProps> = ({
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<FaqAiAssistResponse | null>(null);
+  const [resultSource, setResultSource] = useState<FaqAssistSource | null>(null);
+  const [instantConfidence, setInstantConfidence] = useState<'high' | 'partial' | 'none' | null>(null);
+  const [matchedKeywords, setMatchedKeywords] = useState<string[]>([]);
+  const [lastInstantContext, setLastInstantContext] = useState<{
+    mode: 'search_and_answer' | 'rephrase';
+    faqItem: FaqItem | null;
+    querySnapshot: string;
+  } | null>(null);
   const [draftReply, setDraftReply] = useState('');
   const [copiedAiReply, setCopiedAiReply] = useState(false);
   const [showSourceCompare, setShowSourceCompare] = useState(true);
@@ -427,6 +437,38 @@ export const FaqView: React.FC<FaqViewProps> = ({
     }
   };
 
+  const runInstantAssist = (opts: {
+    mode: 'search_and_answer' | 'rephrase';
+    faqItem?: FaqItem | null;
+    nextSeed?: number;
+    nextTone?: FaqTone;
+    queryOverride?: string;
+  }) => {
+    const targetTone = opts.nextTone ?? tone;
+    const targetSeed = opts.nextSeed ?? variationSeed;
+    const targetQuery = (opts.queryOverride ?? customerQuery).trim();
+    const instant = buildInstantFaqAssist({
+      mode: opts.mode,
+      customerQuery: targetQuery,
+      selectedFaq: opts.faqItem ?? null,
+      tone: targetTone,
+      variationSeed: targetSeed,
+      faqs: activeFaqs,
+    });
+    setAiError(null);
+    setResultSource('instant_free');
+    setInstantConfidence(instant.confidence);
+    setMatchedKeywords(instant.matchedTerms);
+    setLastInstantContext({
+      mode: opts.mode,
+      faqItem: opts.faqItem ?? null,
+      querySnapshot: targetQuery,
+    });
+    setAiResult(instant);
+    setDraftReply(instant.replyText);
+    setShowSourceCompare(true);
+  };
+
   const runAiAssist = async (opts: {
     mode: 'search_and_answer' | 'rephrase';
     faqItem?: FaqItem | null;
@@ -447,6 +489,10 @@ export const FaqView: React.FC<FaqViewProps> = ({
         variationSeed: seedToUse,
         faqs: activeFaqs,
       });
+      setResultSource('gemini_ai');
+      setInstantConfidence(null);
+      setMatchedKeywords([]);
+      setLastInstantContext(null);
       setAiResult(result);
       setDraftReply(result.replyText);
       setShowSourceCompare(true);
@@ -457,14 +503,47 @@ export const FaqView: React.FC<FaqViewProps> = ({
     }
   };
 
+  const handleToneSelect = (nextTone: FaqTone) => {
+    setTone(nextTone);
+    if (resultSource === 'instant_free' && lastInstantContext) {
+      runInstantAssist({
+        mode: lastInstantContext.mode,
+        faqItem: lastInstantContext.faqItem,
+        nextSeed: variationSeed,
+        nextTone,
+        queryOverride: lastInstantContext.querySnapshot,
+      });
+    }
+  };
+
   const handleSearchAndAnswer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!customerQuery.trim()) return;
     setSelectedFaqForAi(null);
     const nextSeed = 1;
     setVariationSeed(nextSeed);
-    await runAiAssist({
+    if (activeFaqs.length === 0) {
+      await runAiAssist({
+        mode: 'search_and_answer',
+        faqItem: null,
+        nextSeed,
+      });
+      return;
+    }
+    runInstantAssist({
       mode: 'search_and_answer',
       faqItem: null,
+      nextSeed,
+    });
+  };
+
+  const handleInstantFormatSpecificFaq = (item: FaqItem) => {
+    const nextSeed = selectedFaqForAi?.id === item.id ? variationSeed + 1 : 1;
+    setSelectedFaqForAi(item);
+    setVariationSeed(nextSeed);
+    runInstantAssist({
+      mode: 'rephrase',
+      faqItem: item,
       nextSeed,
     });
   };
@@ -482,7 +561,19 @@ export const FaqView: React.FC<FaqViewProps> = ({
     });
   };
 
-  const handleShuffleVariation = async () => {
+  const handleShuffleInstantVariation = () => {
+    if (!lastInstantContext) return;
+    const nextSeed = variationSeed + 1;
+    setVariationSeed(nextSeed);
+    runInstantAssist({
+      mode: lastInstantContext.mode,
+      faqItem: lastInstantContext.faqItem,
+      nextSeed,
+      queryOverride: lastInstantContext.querySnapshot,
+    });
+  };
+
+  const handleAskGeminiFromCurrent = async () => {
     const nextSeed = variationSeed + 1;
     setVariationSeed(nextSeed);
     await runAiAssist({
@@ -750,7 +841,9 @@ export const FaqView: React.FC<FaqViewProps> = ({
                       {isMatchedByAi && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="font-medium text-emerald-700">AI อ้างอิงข้อนี้</span>
+                          <span className="font-medium text-emerald-700">
+                            {resultSource === 'instant_free' ? 'จับคู่คำตอบข้อนี้ (ฟรี)' : 'AI อ้างอิงข้อนี้'}
+                          </span>
                         </>
                       )}
                       <span aria-hidden="true">·</span>
@@ -885,15 +978,25 @@ export const FaqView: React.FC<FaqViewProps> = ({
                     </button>
 
                     {!item.is_archived && (
-                      <button
-                        type="button"
-                        onClick={() => handleRephraseSpecificFaq(item)}
-                        disabled={aiLoading}
-                        className="crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 px-3.5 py-2 text-xs font-medium text-blue-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-                      >
-                        <Wand2 className="w-3.5 h-3.5" />
-                        <span>ปรับสำนวนด้วย AI (ไม่ซ้ำคำเดิม)</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleInstantFormatSpecificFaq(item)}
+                          className="crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-3.5 py-2 text-xs font-medium text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Zap className="w-3.5 h-3.5" />
+                          <span>ปรับคำพร้อมส่ง (ฟรี)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRephraseSpecificFaq(item)}
+                          disabled={aiLoading}
+                          className="crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 px-3.5 py-2 text-xs font-medium text-blue-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                        >
+                          <Wand2 className="w-3.5 h-3.5" />
+                          <span>ปรับสำนวนด้วย AI</span>
+                        </button>
+                      </>
                     )}
                   </div>
                 </article>
@@ -902,17 +1005,19 @@ export const FaqView: React.FC<FaqViewProps> = ({
           )}
         </section>
 
-        {/* Right Column: Sticky AI Smart Search & Meaning-Preserving Rephrase Panel */}
+        {/* Right Column: Sticky Hybrid Instant FAQ + AI Out-of-FAQ Assistant */}
         <aside className="xl:col-span-5 xl:sticky xl:top-24">
           <div className="crm-surface-card rounded-xl border border-slate-200 bg-white p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-blue-700 shrink-0" />
-                  <span>ผู้ช่วย AI ค้นหา &amp; ปรับคำตอบ</span>
+                  <Zap className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>Hybrid Instant FAQ &amp; ผู้ช่วย AI</span>
                 </h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  จับคู่คำถามจากคลัง FAQ ปรับสำนวนตามช่องทาง Chat / Comment ออฟฟิเชียล หรือช่วยร่างคำตอบเบื้องต้นกรณีไม่มีใน FAQ (พร้อมป้ายเตือนให้ตรวจสอบ)
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  ค้นหาและปรับคำให้คงความหมายเดิมทันทีแบบ{' '}
+                  <span className="font-semibold text-emerald-700">ฟรีไม่จำกัด</span>{' '}
+                  (ไม่เติมคำทักทาย/ปิดท้ายยาวเกินจำเป็น) และเก็บโควต้า AI ไว้ใช้เฉพาะคำถามนอกคลัง FAQ
                 </p>
               </div>
               {(selectedFaqForAi || aiResult || customerQuery) && (
@@ -922,6 +1027,10 @@ export const FaqView: React.FC<FaqViewProps> = ({
                     setSelectedFaqForAi(null);
                     setCustomerQuery('');
                     setAiResult(null);
+                    setResultSource(null);
+                    setInstantConfidence(null);
+                    setMatchedKeywords([]);
+                    setLastInstantContext(null);
                     setDraftReply('');
                     setAiError(null);
                   }}
@@ -984,7 +1093,7 @@ export const FaqView: React.FC<FaqViewProps> = ({
                       <button
                         key={opt.id}
                         type="button"
-                        onClick={() => setTone(opt.id)}
+                        onClick={() => handleToneSelect(opt.id)}
                         title={opt.hint}
                         className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                           active
@@ -1005,7 +1114,7 @@ export const FaqView: React.FC<FaqViewProps> = ({
 
               {activeFaqs.length === 0 && (
                 <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900">
-                  คลัง FAQ ยังไม่มีข้อมูล — AI ยังช่วยร่างคำตอบเบื้องต้นให้ได้ โดยจะติดป้ายเตือนให้ตรวจสอบอย่างละเอียดก่อนส่งลูกค้า
+                  คลัง FAQ ยังไม่มีข้อมูล — สามารถกดให้ AI ช่วยคิดคำตอบเบื้องต้นให้ได้ โดยจะติดป้ายเตือนให้ตรวจสอบอย่างละเอียดก่อนส่งลูกค้า
                 </div>
               )}
 
@@ -1017,21 +1126,43 @@ export const FaqView: React.FC<FaqViewProps> = ({
                 >
                   {aiLoading ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : activeFaqs.length > 0 ? (
+                    <Zap className="w-3.5 h-3.5 text-emerald-400" />
                   ) : (
                     <Sparkles className="w-3.5 h-3.5" />
                   )}
-                  <span>{aiLoading ? 'กำลังค้นหาและเรียบเรียง...' : 'ค้นหาและร่างคำตอบ'}</span>
+                  <span>
+                    {aiLoading
+                      ? 'กำลังประมวลผลด้วย AI...'
+                      : activeFaqs.length > 0
+                        ? 'ค้นหาและปรับคำทันที (ฟรี)'
+                        : 'ให้ AI ช่วยร่างคำตอบ'}
+                  </span>
                 </button>
 
-                {(aiResult || selectedFaqForAi) && (
+                {resultSource === 'instant_free' && aiResult && aiResult.matchedFaqIds.length > 0 && (
                   <button
                     type="button"
-                    onClick={handleShuffleVariation}
-                    disabled={aiLoading || (!selectedFaqForAi && !customerQuery.trim())}
-                    className="crm-btn-interactive inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-3.5 py-2.5 text-xs font-medium text-slate-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    onClick={handleShuffleInstantVariation}
+                    className="crm-btn-interactive inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-3 py-2.5 text-xs font-medium text-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${aiLoading ? 'animate-spin' : ''}`} />
-                    <span>สุ่มปรับสำนวนใหม่</span>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>ปรับคำใหม่ (ฟรี)</span>
+                  </button>
+                )}
+
+                {activeFaqs.length > 0 && (customerQuery.trim() || selectedFaqForAi) && (
+                  <button
+                    type="button"
+                    onClick={handleAskGeminiFromCurrent}
+                    disabled={aiLoading || (!selectedFaqForAi && !customerQuery.trim())}
+                    title="เรียก Gemini AI ช่วยคิดหรือเรียบเรียงคำตอบเพิ่มเติม (ใช้โควต้า AI)"
+                    className="crm-btn-interactive inline-flex items-center justify-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 px-3 py-2.5 text-xs font-medium text-blue-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      {resultSource === 'gemini_ai' ? 'สุ่มสำนวน AI ใหม่' : 'ใช้ AI ช่วยคิด/เกลาเพิ่ม'}
+                    </span>
                   </button>
                 )}
               </div>
@@ -1047,110 +1178,159 @@ export const FaqView: React.FC<FaqViewProps> = ({
               </div>
             )}
 
-            {/* AI Draft Output + Fact Check */}
+            {/* Hybrid Instant / AI Draft Output + Fact Check */}
             {aiResult && (
               <div className="pt-4 border-t border-slate-200 space-y-3.5">
-                {needsCarefulReview ? (
+                {resultSource === 'instant_free' && aiResult.matchedFaqIds.length === 0 ? (
                   <div
                     role="status"
-                    className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-3 text-xs text-amber-950 space-y-1.5"
+                    className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3.5 text-xs text-amber-950 space-y-2.5"
                   >
                     <div className="flex items-start gap-2 font-bold text-amber-900">
                       <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                      <span>
-                        ไม่มีข้อมูลใน FAQ — AI ช่วยคิดคำตอบ (กรุณาตรวจสอบอย่างละเอียด)
-                      </span>
+                      <span>ไม่พบหัวข้อที่ตรงในคลัง FAQ (ยังไม่เสียโควต้า AI)</span>
                     </div>
                     <p className="text-amber-900/90 leading-relaxed pl-6">
-                      {aiResult.missingInfoNote ||
-                        'คำตอบนี้มีส่วนที่ไม่มีข้อมูลในคลัง FAQ ของบริษัท กรุณาตรวจสอบนโยบาย ตัวเลข และเงื่อนไขจริงก่อนคัดลอกส่งลูกค้า'}
+                      คำถามนี้อาจอยู่นอกคลังข้อมูลมาตรฐาน กดปุ่มด้านล่างเพื่อให้ Gemini AI ช่วยคิดคำตอบเบื้องต้นและติดป้ายแจ้งเตือนให้ตรวจสอบอย่างละเอียด
                     </p>
-                    {aiResult.unverifiedTopics.length > 0 && (
-                      <div className="pl-6 pt-0.5">
-                        <div className="font-semibold text-amber-900">
-                          ประเด็นที่ไม่มีใน FAQ (ต้องตรวจเพิ่ม):
+                    <div className="pl-6">
+                      <button
+                        type="button"
+                        onClick={handleAskGeminiFromCurrent}
+                        disabled={aiLoading || !customerQuery.trim()}
+                        className="crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 px-3.5 py-2 text-xs font-medium text-white cursor-pointer disabled:opacity-50"
+                      >
+                        {aiLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>ให้ AI ช่วยคิดคำตอบนอกคลัง FAQ</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {resultSource === 'instant_free' ? (
+                      <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-950 space-y-1">
+                        <div className="flex items-center gap-2 font-semibold text-emerald-900">
+                          <Zap className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <span className="tabular-nums">
+                            จับคู่คลัง FAQ ทันที · ฟรีไม่จำกัด ({matchedSourceFaqs.length} หัวข้อ)
+                          </span>
                         </div>
-                        <ul className="list-disc pl-4 mt-0.5 space-y-0.5 text-amber-900/95">
-                          {aiResult.unverifiedTopics.map((topic, idx) => (
-                            <li key={idx}>{topic}</li>
+                        {matchedKeywords.length > 0 && (
+                          <div className="pl-6 text-[11px] text-emerald-800">
+                            คำที่จับคู่ได้: {matchedKeywords.join(' · ')}
+                          </div>
+                        )}
+                        {instantConfidence === 'partial' && aiResult.missingInfoNote && (
+                          <div className="pl-6 pt-1 text-[11px] text-amber-900">
+                            {aiResult.missingInfoNote}
+                          </div>
+                        )}
+                      </div>
+                    ) : needsCarefulReview ? (
+                      <div
+                        role="status"
+                        className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-3 text-xs text-amber-950 space-y-1.5"
+                      >
+                        <div className="flex items-start gap-2 font-bold text-amber-900">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span>
+                            ไม่มีข้อมูลใน FAQ — AI ช่วยคิดคำตอบ (กรุณาตรวจสอบอย่างละเอียด)
+                          </span>
+                        </div>
+                        <p className="text-amber-900/90 leading-relaxed pl-6">
+                          {aiResult.missingInfoNote ||
+                            'คำตอบนี้มีส่วนที่ไม่มีข้อมูลในคลัง FAQ ของบริษัท กรุณาตรวจสอบนโยบาย ตัวเลข และเงื่อนไขจริงก่อนคัดลอกส่งลูกค้า'}
+                        </p>
+                        {aiResult.unverifiedTopics.length > 0 && (
+                          <div className="pl-6 pt-0.5">
+                            <div className="font-semibold text-amber-900">
+                              ประเด็นที่ไม่มีใน FAQ (ต้องตรวจเพิ่ม):
+                            </div>
+                            <ul className="list-disc pl-4 mt-0.5 space-y-0.5 text-amber-900/95">
+                              {aiResult.unverifiedTopics.map((topic, idx) => (
+                                <li key={idx}>{topic}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs text-blue-900 flex items-center gap-2 font-medium">
+                        <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
+                        <span className="tabular-nums">
+                          เรียบเรียงโดย Gemini AI จากคลัง FAQ ({matchedSourceFaqs.length} หัวข้อ)
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-slate-900">
+                        ร่างคำตอบสำหรับส่งลูกค้า (ปรับแก้ก่อนคัดลอกได้)
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(draftReply, { isAi: true })}
+                        disabled={!draftReply.trim()}
+                        className="crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                      >
+                        {copiedAiReply ? (
+                          <Check className="w-3.5 h-3.5" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedAiReply ? 'คัดลอกแล้ว' : 'คัดลอกคำตอบ'}</span>
+                      </button>
+                    </div>
+
+                    <textarea
+                      rows={6}
+                      value={draftReply}
+                      onChange={(e) => setDraftReply(e.target.value)}
+                      className={`w-full rounded-lg border px-3.5 py-2.5 text-sm text-slate-900 leading-relaxed resize-y ${
+                        resultSource === 'gemini_ai' && needsCarefulReview
+                          ? 'border-amber-300 bg-amber-50/30 focus:bg-white'
+                          : 'border-slate-200 bg-slate-50 focus:bg-white'
+                      }`}
+                    />
+
+                    {resultSource === 'gemini_ai' && !needsCarefulReview && aiResult.missingInfoNote && (
+                      <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                        <span className="font-semibold">หมายเหตุสำหรับ CS: </span>
+                        {aiResult.missingInfoNote}
+                      </div>
+                    )}
+
+                    {aiResult.preservedFacts.length > 0 && (
+                      <div className="pt-2 border-t border-slate-100">
+                        <div className="text-xs font-semibold text-slate-600 mb-1">
+                          เงื่อนไขและตัวเลขสำคัญที่คงไว้ครบถ้วน
+                        </div>
+                        <ul className="space-y-1 text-xs text-slate-700 list-disc pl-4 tabular-nums">
+                          {aiResult.preservedFacts.map((fact, idx) => (
+                            <li key={idx}>{fact}</li>
                           ))}
                         </ul>
                       </div>
                     )}
-                  </div>
-                ) : (
-                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-900 flex items-center gap-2 font-medium">
-                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span className="tabular-nums">
-                      อ้างอิงข้อมูลจากคลัง FAQ โดยตรง ({matchedSourceFaqs.length} หัวข้อ)
-                    </span>
-                  </div>
-                )}
 
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-slate-900">
-                    ร่างคำตอบสำหรับส่งลูกค้า (ปรับแก้ก่อนคัดลอกได้)
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopyText(draftReply, { isAi: true })}
-                    disabled={!draftReply.trim()}
-                    className="crm-btn-interactive inline-flex items-center gap-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                  >
-                    {copiedAiReply ? (
-                      <Check className="w-3.5 h-3.5" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>{copiedAiReply ? 'คัดลอกแล้ว' : 'คัดลอกคำตอบ'}</span>
-                  </button>
-                </div>
-
-                <textarea
-                  rows={6}
-                  value={draftReply}
-                  onChange={(e) => setDraftReply(e.target.value)}
-                  className={`w-full rounded-lg border px-3.5 py-2.5 text-sm text-slate-900 leading-relaxed resize-y ${
-                    needsCarefulReview
-                      ? 'border-amber-300 bg-amber-50/30 focus:bg-white'
-                      : 'border-slate-200 bg-slate-50 focus:bg-white'
-                  }`}
-                />
-
-                {!needsCarefulReview && aiResult.missingInfoNote && (
-                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-                    <span className="font-semibold">หมายเหตุสำหรับ CS: </span>
-                    {aiResult.missingInfoNote}
-                  </div>
-                )}
-
-                {aiResult.preservedFacts.length > 0 && (
-                  <div className="pt-2 border-t border-slate-100">
-                    <div className="text-xs font-semibold text-slate-600 mb-1">
-                      เงื่อนไขและตัวเลขสำคัญที่คงไว้ครบถ้วน
-                    </div>
-                    <ul className="space-y-1 text-xs text-slate-700 list-disc pl-4 tabular-nums">
-                      {aiResult.preservedFacts.map((fact, idx) => (
-                        <li key={idx}>{fact}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {matchedSourceFaqs.length > 0 && (
-                  <div className="pt-2 border-t border-slate-100 space-y-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowSourceCompare((v) => !v)}
-                      className="w-full flex items-center justify-between text-xs font-semibold text-slate-700 hover:text-slate-900 cursor-pointer"
-                    >
-                      <span className="tabular-nums">
-                        เทียบต้นฉบับ FAQ ที่ AI อ้างอิง ({matchedSourceFaqs.length} ข้อ)
-                      </span>
-                      <span className="text-blue-700 font-medium">
-                        {showSourceCompare ? 'ซ่อนต้นฉบับ' : 'ดูต้นฉบับ'}
-                      </span>
-                    </button>
+                    {matchedSourceFaqs.length > 0 && (
+                      <div className="pt-2 border-t border-slate-100 space-y-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowSourceCompare((v) => !v)}
+                          className="w-full flex items-center justify-between text-xs font-semibold text-slate-700 hover:text-slate-900 cursor-pointer"
+                        >
+                          <span className="tabular-nums">
+                            เทียบต้นฉบับ FAQ ที่อ้างอิง ({matchedSourceFaqs.length} ข้อ)
+                          </span>
+                          <span className="text-blue-700 font-medium">
+                            {showSourceCompare ? 'ซ่อนต้นฉบับ' : 'ดูต้นฉบับ'}
+                          </span>
+                        </button>
 
                     {showSourceCompare && (
                       <div className="space-y-3 pt-1">
@@ -1180,6 +1360,8 @@ export const FaqView: React.FC<FaqViewProps> = ({
                       </div>
                     )}
                   </div>
+                )}
+                  </>
                 )}
               </div>
             )}
