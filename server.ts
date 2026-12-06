@@ -882,6 +882,8 @@ function getAnnouncementSeverityMeta(severity: AnnouncementSeverity): {
   int: number;
   larkTemplate: string;
   label: string;
+  shortTag: string;
+  emoji: string;
 } {
   switch (severity) {
     case 'critical':
@@ -890,20 +892,26 @@ function getAnnouncementSeverityMeta(severity: AnnouncementSeverity): {
         int: 0xdc2626,
         larkTemplate: 'red',
         label: 'ประกาศด่วน / วิกฤต',
+        shortTag: 'ด่วน · วิกฤต',
+        emoji: '🚨',
       };
     case 'warning':
       return {
         hex: '#d97706',
         int: 0xd97706,
-        larkTemplate: 'orange',
+        larkTemplate: 'red',
         label: 'แจ้งเตือน / เฝ้าระวัง',
+        shortTag: 'เฝ้าระวัง',
+        emoji: '⚠️',
       };
     case 'info':
       return {
         hex: '#2563eb',
         int: 0x2563eb,
-        larkTemplate: 'blue',
+        larkTemplate: 'red',
         label: 'ประกาศทีมทั่วไป',
+        shortTag: 'ประกาศทีม',
+        emoji: '📢',
       };
   }
 }
@@ -913,27 +921,31 @@ export function buildAnnouncementLarkCardObject(
 ): Record<string, unknown> {
   const sev = getAnnouncementSeverityMeta(data.severity);
   const timestamp = new Date().toISOString();
+  const safeTitle = escapeLarkMd(data.title.slice(0, 140));
+  const safeMessage = escapeLarkMd(data.message.slice(0, 2000));
+  const safeScope = escapeLarkMd(data.scopeTeamName || 'ทุกทีม (Global)');
+  const safeActor = escapeLarkMd(data.actorName || 'หัวหน้าทีม / Admin');
 
   const fields: Array<{ is_short: boolean; text: { tag: 'lark_md'; content: string } }> = [
     {
       is_short: true,
       text: {
         tag: 'lark_md',
-        content: `**ระดับความสำคัญ**\n${sev.label}`,
+        content: `**ระดับความสำคัญ**\n<font color='red'>**${sev.label}**</font>`,
       },
     },
     {
       is_short: true,
       text: {
         tag: 'lark_md',
-        content: `**กลุ่มเป้าหมาย**\n${escapeLarkMd(data.scopeTeamName || 'ทุกทีม (Global)')}`,
+        content: `**กลุ่มเป้าหมาย**\n<font color='blue'>**${safeScope}**</font>`,
       },
     },
     {
       is_short: true,
       text: {
         tag: 'lark_md',
-        content: `**ประกาศโดย**\n${escapeLarkMd(data.actorName || 'หัวหน้าทีม / Admin')}`,
+        content: `**ประกาศโดย**\n${safeActor}`,
       },
     },
   ];
@@ -943,7 +955,7 @@ export function buildAnnouncementLarkCardObject(
       is_short: true,
       text: {
         tag: 'lark_md',
-        content: `**แสดงถึงวันที่**\n${escapeLarkMd(data.expiresAt)}`,
+        content: `**แสดงถึงวันที่**\n<font color='red'>**${escapeLarkMd(data.expiresAt)}**</font>`,
       },
     });
   }
@@ -953,7 +965,7 @@ export function buildAnnouncementLarkCardObject(
       is_short: true,
       text: {
         tag: 'lark_md',
-        content: `**เลขเคสอ้างอิง**\n${escapeLarkMd(data.referenceCaseNo)}`,
+        content: `**เลขเคสอ้างอิง**\n<font color='blue'>**${escapeLarkMd(data.referenceCaseNo)}**</font>`,
       },
     });
   }
@@ -963,7 +975,15 @@ export function buildAnnouncementLarkCardObject(
       tag: 'div',
       text: {
         tag: 'lark_md',
-        content: escapeLarkMd(data.message.slice(0, 2000)),
+        content: `🔴🔵 <font color='red'>**แถบประกาศสำคัญประจำวันของทีม**</font> · <font color='blue'>**${sev.shortTag}**</font>\n<font color='blue'>**หัวข้อ:**</font> **${safeTitle}**`,
+      },
+    },
+    { tag: 'hr' },
+    {
+      tag: 'div',
+      text: {
+        tag: 'lark_md',
+        content: safeMessage,
       },
     },
     {
@@ -979,7 +999,7 @@ export function buildAnnouncementLarkCardObject(
         tag: 'div',
         text: {
           tag: 'lark_md',
-          content: `**สคริปต์แนะนำสำหรับแจ้งร้านค้า**\n${escapeLarkMd(data.actionGuide.slice(0, 1000))}`,
+          content: `<font color='blue'>**📋 สคริปต์แนะนำสำหรับแจ้งร้านค้า**</font>\n${escapeLarkMd(data.actionGuide.slice(0, 1000))}`,
         },
       }
     );
@@ -1018,11 +1038,21 @@ export function buildAnnouncementLarkCardObject(
       enable_forward: true,
     },
     header: {
-      template: sev.larkTemplate,
+      template: 'red',
       title: {
         tag: 'plain_text',
-        content: `${sev.label} · ${data.title}`.slice(0, 120),
+        content: `${sev.emoji} ${sev.label} · ${data.title}`.slice(0, 120),
       },
+      text_tag_list: [
+        {
+          tag: 'text_tag',
+          text: {
+            tag: 'plain_text',
+            content: sev.shortTag,
+          },
+          color: 'blue',
+        },
+      ],
     },
     elements,
   };
