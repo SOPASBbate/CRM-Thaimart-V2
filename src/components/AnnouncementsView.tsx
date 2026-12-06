@@ -720,8 +720,8 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
             </div>
 
             {showLarkHint && (
-              <p className="text-[11px] text-blue-700">
-                ตรวจพบ Lark / Feishu: ระบบจะส่งเป็นการ์ด Interactive Card แยกสีตามระดับประกาศ (แดง/ส้ม/น้ำเงิน) พร้อมสคริปต์สำหรับแจ้งร้านค้า (หากเปิด Custom Keywords ในบอท Lark แนะนำให้ตั้งคำว่า &quot;ประกาศ&quot;)
+              <p className="text-[11px] text-violet-800">
+                ตรวจพบ Lark / Feishu: ระบบจะส่งเป็นการ์ด Interactive Card แยกสีไม่ซ้ำแจ้งเตือนเคส (วิกฤต = แดงเข้ม Carmine + แท็กน้ำเงิน · เฝ้าระวัง = เหลือง Yellow · ทั่วไป = ม่วง Violet) พร้อมสคริปต์สำหรับแจ้งร้านค้า (หากเปิด Custom Keywords ในบอท Lark แนะนำให้ตั้งคำว่า &quot;ประกาศ&quot;)
               </p>
             )}
 
@@ -837,9 +837,9 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
               <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
                 {(
                   [
-                    { id: 'critical', label: 'วิกฤต', activeCls: 'bg-red-600 text-white' },
+                    { id: 'critical', label: 'วิกฤต', activeCls: 'bg-rose-700 text-white' },
                     { id: 'warning', label: 'เฝ้าระวัง', activeCls: 'bg-amber-600 text-white' },
-                    { id: 'info', label: 'ทั่วไป', activeCls: 'bg-blue-700 text-white' },
+                    { id: 'info', label: 'ทั่วไป', activeCls: 'bg-violet-700 text-white' },
                   ] as const
                 ).map((opt) => (
                   <button
@@ -1125,17 +1125,17 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
                     : Megaphone;
               const sevColorCls =
                 item.severity === 'critical'
-                  ? 'text-red-700'
+                  ? 'text-rose-700'
                   : item.severity === 'warning'
                     ? 'text-amber-700'
-                    : 'text-blue-700';
+                    : 'text-violet-700';
               const cardBorderCls =
                 isPinnedLive && item.severity === 'critical'
-                  ? 'border-red-200 bg-red-50/30'
+                  ? 'border-rose-300 bg-rose-50/40'
                   : isPinnedLive && item.severity === 'warning'
-                    ? 'border-amber-200 bg-amber-50/30'
+                    ? 'border-amber-300 bg-amber-50/40'
                     : isPinnedLive
-                      ? 'border-blue-200 bg-blue-50/20'
+                      ? 'border-violet-200 bg-violet-50/30'
                       : 'border-slate-200 bg-slate-50/60';
               const refDisplay = item.reference_case_no
                 ? resolveCaseLinkDisplay(item.reference_case_no)

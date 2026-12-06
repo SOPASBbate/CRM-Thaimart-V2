@@ -9,7 +9,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { computeLarkWebhookSign, createAppServer } from './server.ts';
+import {
+  buildLarkInteractiveCardObject,
+  computeLarkWebhookSign,
+  createAppServer,
+} from './server.ts';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-desk-server-test-'));
 const originalFetch = globalThis.fetch;
@@ -1025,12 +1029,20 @@ try {
       title?: { content?: string };
       text_tag_list?: Array<{ tag?: string; color?: string; text?: { content?: string } }>;
     };
-    elements?: Array<{ tag?: string; text?: { content?: string } }>;
+    elements?: Array<{
+      tag?: string;
+      text?: { content?: string };
+      actions?: Array<{ type?: string }>;
+    }>;
   };
-  assert.equal(annCard.header?.template, 'red');
+  assert.equal(annCard.header?.template, 'carmine');
   assert.equal(annCard.header?.text_tag_list?.[0]?.color, 'blue');
   assert.match(String(annCard.header?.title?.content ?? ''), /ระบบ OTP ขัดข้องชั่วคราว/);
-  assert.ok(annCard.elements?.some((el) => el.tag === 'action'));
+  assert.ok(
+    annCard.elements?.some(
+      (el) => el.tag === 'action' && el.actions?.[0]?.type === 'danger'
+    )
+  );
   assert.ok(
     annCard.elements?.some(
       (el) =>
@@ -1044,6 +1056,90 @@ try {
       (el) => el.tag === 'div' && String(el.text?.content ?? '').includes('สคริปต์แนะนำ')
     )
   );
+
+  // Dispatch warning & info severities and ensure all 3 announcement colors are mutually distinct
+  // and NEVER match any Case notification header.template color
+  const annWarningRes = await originalFetch(`${baseUrl}/api/announcements/webhook/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-tl', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      announcementId: 'ann_qr_02',
+      title: 'ชำระเงิน QR ล่าช้ากว่าปกติ',
+      message: 'ตรวจสอบสลิปก่อนเปิดเคสส่งต่อบัญชี',
+      severity: 'warning',
+      scopeTeamName: 'ทุกทีม (Global)',
+      referenceCaseNo: '99124',
+      referenceCaseUrl: 'https://cdp-thaimart.7ideasbpi.biz/cases/99124',
+      actorName: 'Team Lead One',
+    }),
+  });
+  assert.equal(annWarningRes.status, 200);
+  const annWarningCard = webhookReceived[webhookReceived.length - 1].body.card as typeof annCard;
+  assert.equal(annWarningCard.header?.template, 'yellow');
+  assert.equal(annWarningCard.header?.text_tag_list?.[0]?.color, 'orange');
+  assert.ok(
+    annWarningCard.elements?.some(
+      (el) => el.tag === 'action' && el.actions?.[0]?.type === 'primary'
+    )
+  );
+
+  const annInfoRes = await originalFetch(`${baseUrl}/api/announcements/webhook/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-tl', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      announcementId: 'ann_info_03',
+      title: 'อัปเดตเวลาประชุมประจำวัน',
+      message: 'ขอให้ Agent เข้าร่วมประชุมสรุปเคสเวลา 10:00 น.',
+      severity: 'info',
+      scopeTeamName: 'ทุกทีม (Global)',
+      actorName: 'Admin User',
+    }),
+  });
+  assert.equal(annInfoRes.status, 200);
+  const annInfoCard = webhookReceived[webhookReceived.length - 1].body.card as typeof annCard;
+  assert.equal(annInfoCard.header?.template, 'violet');
+  assert.equal(annInfoCard.header?.text_tag_list?.[0]?.color, 'turquoise');
+
+  const annTemplates = [
+    annCard.header?.template,
+    annWarningCard.header?.template,
+    annInfoCard.header?.template,
+  ];
+  assert.equal(new Set(annTemplates).size, 3, 'Each announcement severity must have its own distinct color');
+
+  const caseEventTypes = [
+    'escalation',
+    'mention',
+    'sla_due',
+    'sla_overdue',
+    'case_created',
+    'escalation_outcome',
+    'note_added',
+    'case_status_changed',
+  ] as const;
+  const caseTemplates = new Set(
+    caseEventTypes.map((eventType) => {
+      const card = buildLarkInteractiveCardObject({
+        eventType,
+        title: `Case ${eventType}`,
+        message: 'Check case',
+        caseId: 'c1',
+        caseNo: 'CASE-1',
+        caseUrl: '',
+        issueSummary: '',
+        slaDueAt: '',
+        actorName: 'Agent',
+        notePreview: '',
+      }) as { header?: { template?: string } };
+      return card.header?.template;
+    })
+  );
+  for (const tpl of annTemplates) {
+    assert.ok(
+      !caseTemplates.has(tpl),
+      `Announcement Lark color "${tpl}" must not overlap with Case alert colors`
+    );
+  }
 
   // Test endpoint works cleanly
   const annTestRes = await originalFetch(`${baseUrl}/api/announcements/webhook/test`, {

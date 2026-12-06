@@ -117,6 +117,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [annWhEnabled, setAnnWhEnabled] = useState(true);
   const [annWhBusy, setAnnWhBusy] = useState(false);
 
+  const [webhooksReloadNonce, setWebhooksReloadNonce] = useState(0);
+
   useEffect(() => {
     if (tab !== 'webhooks') return;
     let active = true;
@@ -127,6 +129,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     ])
       .then(([list, annCfg]) => {
         if (!active) return;
+        setError(null);
         setWebhooks(list);
         if (annCfg) {
           setAnnWebhook(annCfg);
@@ -143,7 +146,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     return () => {
       active = false;
     };
-  }, [tab]);
+  }, [tab, webhooksReloadNonce]);
 
   const openCreateUser = () => {
     setEditingStaff(null);
@@ -567,17 +570,29 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       </div>
 
       {error && (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 space-y-1.5">
-          <div>{error}</div>
-          {error.includes('operation-not-allowed') && (
-            <a
-              href={FIREBASE_PROVIDERS_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-block text-xs font-semibold text-blue-700 underline hover:text-blue-800"
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="space-y-1">
+            <div>{error}</div>
+            {error.includes('operation-not-allowed') && (
+              <a
+                href={FIREBASE_PROVIDERS_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-block text-xs font-semibold text-blue-700 underline hover:text-blue-800"
+              >
+                คลิกเพื่อไปเปิด Email/Password ใน Firebase Console →
+              </a>
+            )}
+          </div>
+          {tab === 'webhooks' && (
+            <button
+              type="button"
+              disabled={loadingWebhooks}
+              onClick={() => setWebhooksReloadNonce((n) => n + 1)}
+              className="self-start sm:self-center rounded-lg border border-red-300 bg-white hover:bg-red-100/70 disabled:opacity-60 px-3 py-1.5 text-xs font-medium text-red-800 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              คลิกเพื่อไปเปิด Email/Password ใน Firebase Console →
-            </a>
+              {loadingWebhooks ? 'กำลังโหลด...' : 'ลองโหลดใหม่'}
+            </button>
           )}
         </div>
       )}
@@ -1000,11 +1015,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           ) : (
             <div className="space-y-4">
               {/* Dedicated Announcement Webhook Channel (Separate from Case Webhooks) */}
-              <div className="bg-blue-50/40 border border-blue-200 rounded-xl p-5 space-y-4">
+              <div className="bg-violet-50/35 border border-violet-200 rounded-xl p-5 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                   <div className="space-y-1.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Megaphone className="w-4 h-4 text-blue-700 shrink-0" />
+                      <Megaphone className="w-4 h-4 text-violet-700 shrink-0" />
                       <span className="text-sm font-semibold text-slate-900">
                         กลุ่มประกาศทีม (แยกต่างหากไม่เกี่ยวกับเคส)
                       </span>
@@ -1115,7 +1130,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 {editingAnnWebhook && (
                   <form
                     onSubmit={(e) => void handleSaveAnnWebhook(e)}
-                    className="border-t border-blue-200 pt-4 space-y-3"
+                    className="border-t border-violet-200 pt-4 space-y-3"
                   >
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                       <div>

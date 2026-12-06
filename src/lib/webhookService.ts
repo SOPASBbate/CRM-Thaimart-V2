@@ -57,6 +57,30 @@ async function getAuthHeaders(includeJson = false): Promise<Record<string, strin
   };
 }
 
+const TRANSIENT_API_STATUSES = new Set([404, 502, 503, 504]);
+
+async function fetchWithApiRetry(
+  url: string,
+  init: RequestInit,
+  maxRetries = 2
+): Promise<Response> {
+  let lastResp: Response | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const resp = await fetch(url, init);
+    lastResp = resp;
+    if (!TRANSIENT_API_STATUSES.has(resp.status) || attempt === maxRetries) {
+      return resp;
+    }
+    // Check if Express already answered with structured JSON error; don't retry real JSON errors
+    const contentType = resp.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      return resp;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 650 * (attempt + 1)));
+  }
+  return lastResp!;
+}
+
 async function parseJsonResponse<T>(resp: Response, fallbackError: string): Promise<T> {
   if (resp.type === 'opaqueredirect' || (resp.status >= 300 && resp.status < 400)) {
     throw new Error('เซสชันการเชื่อมต่อหมดอายุชั่วคราว กรุณารีเฟรชหน้าเว็บแล้วลองใหม่อีกครั้ง');
@@ -68,6 +92,11 @@ async function parseJsonResponse<T>(resp: Response, fallbackError: string): Prom
   } catch {
     if (resp.status === 405) {
       throw new Error(`${fallbackError} (HTTP 405 — ปลายทางไม่รองรับคำขอ API)`);
+    }
+    if (resp.status === 404) {
+      throw new Error(
+        `${fallbackError} (HTTP 404 — เซิร์ฟเวอร์กำลังเริ่มต้นหรือยังไม่เชื่อมต่อ API หลังบ้าน กรุณารีเฟรชหน้าเว็บแล้วลองใหม่)`
+      );
     }
     if (text.trimStart().startsWith('<')) {
       throw new Error(`${fallbackError} (เซิร์ฟเวอร์ตอบกลับเป็นหน้าเว็บ HTTP ${resp.status})`);
@@ -83,7 +112,7 @@ async function parseJsonResponse<T>(resp: Response, fallbackError: string): Prom
 
 export async function fetchAdminTeamWebhooks(): Promise<TeamWebhookConfig[]> {
   const headers = await getAuthHeaders();
-  const resp = await fetch('/api/admin/webhooks', { headers, redirect: 'manual' });
+  const resp = await fetchWithApiRetry('/api/admin/webhooks', { headers, redirect: 'manual' });
   const data = await parseJsonResponse<{ webhooks?: TeamWebhookConfig[] }>(
     resp,
     'ไม่สามารถโหลดการตั้งค่า Webhook ได้'
@@ -102,7 +131,7 @@ export async function saveAdminTeamWebhook(
   }
 ): Promise<TeamWebhookConfig> {
   const headers = await getAuthHeaders(true);
-  const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}`, {
+  const resp = await fetchWithApiRetry(`/api/admin/webhooks/${encodeURIComponent(teamId)}`, {
     method: 'PUT',
     redirect: 'manual',
     headers,
@@ -120,7 +149,7 @@ export async function testAdminTeamWebhook(
   teamName: string
 ): Promise<{ ok: boolean; error?: string; webhook?: TeamWebhookConfig }> {
   const headers = await getAuthHeaders(true);
-  const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}/test`, {
+  const resp = await fetchWithApiRetry(`/api/admin/webhooks/${encodeURIComponent(teamId)}/test`, {
     method: 'POST',
     redirect: 'manual',
     headers,
@@ -154,7 +183,7 @@ export async function testAdminTeamWebhook(
 
 export async function deleteAdminTeamWebhook(teamId: string): Promise<void> {
   const headers = await getAuthHeaders();
-  const resp = await fetch(`/api/admin/webhooks/${encodeURIComponent(teamId)}`, {
+  const resp = await fetchWithApiRetry(`/api/admin/webhooks/${encodeURIComponent(teamId)}`, {
     method: 'DELETE',
     redirect: 'manual',
     headers,
@@ -214,7 +243,10 @@ export async function dispatchTeamWebhook(payload: {
 // ==================== DEDICATED ANNOUNCEMENT WEBHOOK (SEPARATE FROM CASE WEBHOOKS) ====================
 export async function fetchAnnouncementWebhook(): Promise<AnnouncementWebhookConfig> {
   const headers = await getAuthHeaders();
-  const resp = await fetch('/api/announcements/webhook', { headers, redirect: 'manual' });
+  const resp = await fetchWithApiRetry('/api/announcements/webhook', {
+    headers,
+    redirect: 'manual',
+  });
   const data = await parseJsonResponse<{ webhook: AnnouncementWebhookConfig }>(
     resp,
     'ไม่สามารถโหลดการตั้งค่ากลุ่ม Lark สำหรับประกาศทีมได้'
@@ -230,7 +262,7 @@ export async function saveAnnouncementWebhook(payload: {
   enabled: boolean;
 }): Promise<AnnouncementWebhookConfig> {
   const headers = await getAuthHeaders(true);
-  const resp = await fetch('/api/announcements/webhook', {
+  const resp = await fetchWithApiRetry('/api/announcements/webhook', {
     method: 'PUT',
     redirect: 'manual',
     headers,
@@ -249,7 +281,7 @@ export async function testAnnouncementWebhook(): Promise<{
   webhook?: AnnouncementWebhookConfig;
 }> {
   const headers = await getAuthHeaders();
-  const resp = await fetch('/api/announcements/webhook/test', {
+  const resp = await fetchWithApiRetry('/api/announcements/webhook/test', {
     method: 'POST',
     redirect: 'manual',
     headers,
@@ -282,7 +314,7 @@ export async function testAnnouncementWebhook(): Promise<{
 
 export async function deleteAnnouncementWebhook(): Promise<void> {
   const headers = await getAuthHeaders();
-  const resp = await fetch('/api/announcements/webhook', {
+  const resp = await fetchWithApiRetry('/api/announcements/webhook', {
     method: 'DELETE',
     redirect: 'manual',
     headers,
@@ -312,7 +344,7 @@ export async function dispatchAnnouncementWebhook(payload: {
 }> {
   try {
     const headers = await getAuthHeaders(true);
-    const resp = await fetch('/api/announcements/webhook/dispatch', {
+    const resp = await fetchWithApiRetry('/api/announcements/webhook/dispatch', {
       method: 'POST',
       redirect: 'manual',
       headers,

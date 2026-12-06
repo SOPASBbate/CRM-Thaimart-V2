@@ -30,35 +30,35 @@ function getBannerStyle(severity: AnnouncementSeverity) {
   switch (severity) {
     case 'critical':
       return {
-        container: 'bg-red-50 border-red-200 text-red-950',
-        iconBox: 'bg-red-600 text-white',
-        severityText: 'text-red-800',
-        metaText: 'text-red-700/80',
-        guideBox: 'bg-white/90 border-red-200/90 text-slate-800',
+        container: 'bg-rose-50 border-rose-300 text-rose-950',
+        iconBox: 'bg-rose-700 text-white',
+        severityText: 'text-rose-800',
+        metaText: 'text-rose-900/80',
+        guideBox: 'bg-white border-rose-200 text-slate-800',
         actionBtn:
-          'border-red-300 bg-white hover:bg-red-100/70 text-red-900',
+          'border-rose-300 bg-white hover:bg-rose-100/70 text-rose-900',
         Icon: ShieldAlert,
       };
     case 'warning':
       return {
-        container: 'bg-amber-50 border-amber-200 text-amber-950',
+        container: 'bg-amber-50 border-amber-300 text-amber-950',
         iconBox: 'bg-amber-600 text-white',
         severityText: 'text-amber-800',
-        metaText: 'text-amber-800/80',
-        guideBox: 'bg-white/90 border-amber-200/90 text-slate-800',
+        metaText: 'text-amber-900/80',
+        guideBox: 'bg-white border-amber-200 text-slate-800',
         actionBtn:
           'border-amber-300 bg-white hover:bg-amber-100/70 text-amber-900',
         Icon: AlertTriangle,
       };
     case 'info':
       return {
-        container: 'bg-blue-50 border-blue-200 text-blue-950',
-        iconBox: 'bg-blue-700 text-white',
-        severityText: 'text-blue-800',
-        metaText: 'text-blue-800/80',
-        guideBox: 'bg-white/90 border-blue-200/90 text-slate-800',
+        container: 'bg-violet-50 border-violet-200 text-violet-950',
+        iconBox: 'bg-violet-700 text-white',
+        severityText: 'text-violet-800',
+        metaText: 'text-violet-900/80',
+        guideBox: 'bg-white border-violet-200 text-slate-800',
         actionBtn:
-          'border-blue-300 bg-white hover:bg-blue-100/70 text-blue-900',
+          'border-violet-300 bg-white hover:bg-violet-100/70 text-violet-900',
         Icon: Megaphone,
       };
   }

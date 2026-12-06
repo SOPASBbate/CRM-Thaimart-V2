@@ -881,36 +881,52 @@ function getAnnouncementSeverityMeta(severity: AnnouncementSeverity): {
   hex: string;
   int: number;
   larkTemplate: string;
+  larkTagColor: string;
+  larkFontColor: string;
+  larkButtonType: 'danger' | 'primary';
   label: string;
   shortTag: string;
+  bannerLine: string;
   emoji: string;
 } {
   switch (severity) {
     case 'critical':
       return {
-        hex: '#dc2626',
-        int: 0xdc2626,
-        larkTemplate: 'red',
-        label: 'ประกาศด่วน / วิกฤต',
-        shortTag: 'ด่วน · วิกฤต',
+        hex: '#be123c',
+        int: 0xbe123c,
+        larkTemplate: 'carmine',
+        larkTagColor: 'blue',
+        larkFontColor: 'red',
+        larkButtonType: 'danger',
+        label: 'วิกฤต / อันตรายเร่งด่วน',
+        shortTag: 'วิกฤต · อันตราย',
+        bannerLine: '🔴🔵 ประกาศด่วนระดับวิกฤต (ต้องดำเนินการทันที)',
         emoji: '🚨',
       };
     case 'warning':
       return {
-        hex: '#d97706',
-        int: 0xd97706,
-        larkTemplate: 'red',
-        label: 'แจ้งเตือน / เฝ้าระวัง',
+        hex: '#eab308',
+        int: 0xeab308,
+        larkTemplate: 'yellow',
+        larkTagColor: 'orange',
+        larkFontColor: 'orange',
+        larkButtonType: 'primary',
+        label: 'เฝ้าระวัง / ปรับปรุงระบบ',
         shortTag: 'เฝ้าระวัง',
+        bannerLine: '🟡 ประกาศเฝ้าระวังและติดตามสถานการณ์',
         emoji: '⚠️',
       };
     case 'info':
       return {
-        hex: '#2563eb',
-        int: 0x2563eb,
-        larkTemplate: 'red',
+        hex: '#8b5cf6',
+        int: 0x8b5cf6,
+        larkTemplate: 'violet',
+        larkTagColor: 'turquoise',
+        larkFontColor: 'violet',
+        larkButtonType: 'primary',
         label: 'ประกาศทีมทั่วไป',
-        shortTag: 'ประกาศทีม',
+        shortTag: 'ประกาศทั่วไป',
+        bannerLine: '🟣 แถบประกาศข่าวสารประจำทีม',
         emoji: '📢',
       };
   }
@@ -931,7 +947,7 @@ export function buildAnnouncementLarkCardObject(
       is_short: true,
       text: {
         tag: 'lark_md',
-        content: `**ระดับความสำคัญ**\n<font color='red'>**${sev.label}**</font>`,
+        content: `**ระดับประกาศ**\n<font color='${sev.larkFontColor}'>**${sev.label}**</font>`,
       },
     },
     {
@@ -955,7 +971,7 @@ export function buildAnnouncementLarkCardObject(
       is_short: true,
       text: {
         tag: 'lark_md',
-        content: `**แสดงถึงวันที่**\n<font color='red'>**${escapeLarkMd(data.expiresAt)}**</font>`,
+        content: `**แสดงถึงวันที่**\n<font color='${sev.larkFontColor}'>**${escapeLarkMd(data.expiresAt)}**</font>`,
       },
     });
   }
@@ -970,12 +986,17 @@ export function buildAnnouncementLarkCardObject(
     });
   }
 
+  const topBannerMarkup =
+    data.severity === 'critical'
+      ? `<font color='red'>**🔴 ประกาศด่วนระดับวิกฤต**</font> · <font color='blue'>**🔵 ต้องดำเนินการทันที**</font>`
+      : `<font color='${sev.larkFontColor}'>**${sev.bannerLine}**</font>`;
+
   const elements: Array<Record<string, unknown>> = [
     {
       tag: 'div',
       text: {
         tag: 'lark_md',
-        content: `🔴🔵 <font color='red'>**แถบประกาศสำคัญประจำวันของทีม**</font> · <font color='blue'>**${sev.shortTag}**</font>\n<font color='blue'>**หัวข้อ:**</font> **${safeTitle}**`,
+        content: `${topBannerMarkup}\n**หัวข้อ:** **${safeTitle}**`,
       },
     },
     { tag: 'hr' },
@@ -999,7 +1020,7 @@ export function buildAnnouncementLarkCardObject(
         tag: 'div',
         text: {
           tag: 'lark_md',
-          content: `<font color='blue'>**📋 สคริปต์แนะนำสำหรับแจ้งร้านค้า**</font>\n${escapeLarkMd(data.actionGuide.slice(0, 1000))}`,
+          content: `<font color='${sev.larkFontColor}'>**📋 สคริปต์แนะนำสำหรับแจ้งร้านค้า**</font>\n${escapeLarkMd(data.actionGuide.slice(0, 1000))}`,
         },
       }
     );
@@ -1015,7 +1036,7 @@ export function buildAnnouncementLarkCardObject(
             tag: 'plain_text',
             content: 'เปิดเคสอ้างอิงในระบบ',
           },
-          type: 'primary',
+          type: sev.larkButtonType,
           url: data.referenceCaseUrl,
         },
       ],
@@ -1027,7 +1048,7 @@ export function buildAnnouncementLarkCardObject(
     elements: [
       {
         tag: 'plain_text',
-        content: `CRM Desk · ประกาศทีม (กลุ่มแยกไม่เกี่ยวกับเคส) · ${data.isTest ? 'ข้อความทดสอบ' : data.announcementId || 'announcement'} · ${timestamp}`,
+        content: `CRM Desk · แถบประกาศสำคัญประจำวันของทีม · ${data.isTest ? 'ข้อความทดสอบ' : data.announcementId || 'announcement'} · ${timestamp}`,
       },
     ],
   });
@@ -1038,7 +1059,7 @@ export function buildAnnouncementLarkCardObject(
       enable_forward: true,
     },
     header: {
-      template: 'red',
+      template: sev.larkTemplate,
       title: {
         tag: 'plain_text',
         content: `${sev.emoji} ${sev.label} · ${data.title}`.slice(0, 120),
@@ -1050,7 +1071,7 @@ export function buildAnnouncementLarkCardObject(
             tag: 'plain_text',
             content: sev.shortTag,
           },
-          color: 'blue',
+          color: sev.larkTagColor,
         },
       ],
     },
