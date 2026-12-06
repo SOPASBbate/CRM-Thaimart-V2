@@ -1414,6 +1414,173 @@
         "created_at",
         "updated_at"
       ]
+    },
+    "TeamWebhookConfig": {
+      "title": "TeamWebhookConfig",
+      "description": "Team-scoped chat webhook configuration stored for Admin fallback when Node.js SQLite API is unavailable.",
+      "type": "object",
+      "properties": {
+        "team_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "webhook_url": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 1024
+        },
+        "masked_url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["lark", "discord", "slack", "google_chat", "custom"]
+        },
+        "has_secret": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "escalation",
+              "mention",
+              "sla_due",
+              "sla_overdue",
+              "case_created",
+              "escalation_outcome",
+              "note_added",
+              "case_status_changed"
+            ]
+          }
+        },
+        "last_status": {
+          "type": "string",
+          "enum": ["", "success", "error"]
+        },
+        "last_error": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "last_sent_at": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updated_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "team_id",
+        "webhook_url",
+        "masked_url",
+        "platform",
+        "has_secret",
+        "enabled",
+        "events",
+        "last_status",
+        "last_error",
+        "last_sent_at",
+        "updated_by",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "AnnouncementWebhookConfig": {
+      "title": "AnnouncementWebhookConfig",
+      "description": "Dedicated announcement chat webhook configuration managed by Admin and TL.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": ["default"]
+        },
+        "channel_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "webhook_url": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 1024
+        },
+        "masked_url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["lark", "discord", "slack", "google_chat", "custom"]
+        },
+        "has_secret": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "last_status": {
+          "type": "string",
+          "enum": ["", "success", "error"]
+        },
+        "last_error": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "last_sent_at": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updated_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "channel_name",
+        "webhook_url",
+        "masked_url",
+        "platform",
+        "has_secret",
+        "enabled",
+        "last_status",
+        "last_error",
+        "last_sent_at",
+        "updated_by",
+        "created_at",
+        "updated_at"
+      ]
     }
   },
   "firestore": {
@@ -1492,6 +1659,14 @@
     "/team_announcements/{announcementId}": {
       "schema": { "$ref": "#/entities/TeamAnnouncement" },
       "description": "Pinned team or global incident/announcement banners managed exclusively by TL and Admin roles."
+    },
+    "/team_webhooks/{teamId}": {
+      "schema": { "$ref": "#/entities/TeamWebhookConfig" },
+      "description": "Admin-only team webhook configurations."
+    },
+    "/announcement_webhook/{docId}": {
+      "schema": { "$ref": "#/entities/AnnouncementWebhookConfig" },
+      "description": "Dedicated team announcement webhook configuration managed by Admin and TL."
     }
   }
 }

@@ -44,6 +44,7 @@ import {
   deleteAnnouncementWebhook,
   dispatchAnnouncementWebhook,
   fetchAnnouncementWebhook,
+  isWebhookStaticFallbackMode,
   saveAnnouncementWebhook,
   testAnnouncementWebhook,
 } from '../lib/webhookService.ts';
@@ -89,6 +90,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
   const [whClearSecret, setWhClearSecret] = useState(false);
   const [whEnabled, setWhEnabled] = useState(true);
   const [whBusy, setWhBusy] = useState(false);
+  const [webhookStaticFallback, setWebhookStaticFallback] = useState(false);
 
   // Create / Edit announcement form state
   const [editingItem, setEditingItem] = useState<TeamAnnouncement | null>(null);
@@ -124,6 +126,9 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
         setWebhookCfg(cfg);
         setWhChannelName(cfg.channel_name || 'กลุ่มประกาศทีม (Lark)');
         setWhEnabled(cfg.has_webhook ? cfg.enabled : true);
+        setWebhookStaticFallback(
+          isWebhookStaticFallbackMode() || cfg.storage_source === 'firestore'
+        );
       })
       .catch(() => {
         // Non-blocking on initial render
@@ -210,6 +215,9 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
         enabled: whEnabled,
       });
       setWebhookCfg(saved);
+      setWebhookStaticFallback(
+        isWebhookStaticFallbackMode() || saved.storage_source === 'firestore'
+      );
       setWhUrlInput('');
       setWhSecretInput('');
       setWhClearSecret(false);
@@ -217,7 +225,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
       onNotify('บันทึกกลุ่มแชท Lark สำหรับประกาศทีมเรียบร้อยแล้ว', 'success');
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'ไม่สามารถบันทึกการตั้งค่ากลุ่มประกาศทีมได้'
+        formatActionErrorMessage(err, 'ไม่สามารถบันทึกการตั้งค่ากลุ่มประกาศทีมได้')
       );
     } finally {
       setWhBusy(false);
@@ -230,6 +238,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
     setWhBusy(true);
     try {
       const res = await testAnnouncementWebhook();
+      setWebhookStaticFallback(isWebhookStaticFallbackMode());
       if (res.webhook) setWebhookCfg(res.webhook);
       if (res.ok) {
         onNotify('ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมบน Lark สำเร็จแล้ว', 'success');
@@ -239,7 +248,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
         onNotify(msg, 'error');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้';
+      const msg = formatActionErrorMessage(err, 'ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้');
       setErrorMsg(msg);
       onNotify(msg, 'error');
     } finally {
@@ -253,6 +262,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
     setWhBusy(true);
     try {
       await deleteAnnouncementWebhook();
+      setWebhookStaticFallback(isWebhookStaticFallbackMode());
       setWebhookCfg({
         has_webhook: false,
         channel_name: '',
@@ -271,7 +281,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
       setShowWebhookConfig(false);
       onNotify('ยกเลิกการเชื่อมต่อกลุ่ม Lark สำหรับประกาศทีมแล้ว', 'success');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'ไม่สามารถลบการเชื่อมต่อกลุ่มประกาศทีมได้');
+      setErrorMsg(formatActionErrorMessage(err, 'ไม่สามารถลบการเชื่อมต่อกลุ่มประกาศทีมได้'));
     } finally {
       setWhBusy(false);
     }
@@ -617,6 +627,11 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
               <p className="text-xs text-slate-500">
                 Webhook นี้ใช้สำหรับส่งประกาศสำคัญของทีมเท่านั้น ไม่เกี่ยวข้องและไม่ปะปนกับห้องแชทแจ้งเตือนเคสของแต่ละทีม
               </p>
+              {webhookStaticFallback && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 leading-relaxed">
+                  โหมดฐานข้อมูลคลาวด์ (Static Fallback): สามารถบันทึก URL และตั้งค่ากลุ่มประกาศลง Firestore ได้โดยไม่มี Error 404 แต่การยิงข้อความจริงเข้า Lark และ Signing Secret ต้องรันผ่านเซิร์ฟเวอร์ Node.js (`server.ts`)
+                </div>
+              )}
               {webhookCfg?.has_webhook && (
                 <div className="pt-1 space-y-1 text-xs">
                   <div className="font-medium text-slate-700">

@@ -76,6 +76,12 @@ import {
   isAnnouncementExpired,
   sortAllAnnouncementsForManager,
 } from './src/lib/announcements.ts';
+import {
+  detectWebhookPlatformClient,
+  isMissingBackendEndpointResponse,
+  maskWebhookUrlClient,
+  validateClientWebhookUrl,
+} from './src/lib/webhookService.ts';
 import type { CaseItem, Team, TeamAnnouncement, UserPublic } from './src/types.ts';
 
 function makeLocalMs(year: number, month: number, day: number, hour = 10, min = 0): number {
@@ -651,6 +657,67 @@ const managerSorted = sortAllAnnouncementsForManager(mockAnnouncements, annBaseN
 assert.equal(managerSorted[0].id, 'ann_crit_line');
 assert.equal(managerSorted.length, 5);
 
+// Verify Team Webhooks & Announcement Webhook Firestore security rules & static fallback detection
+assert.match(rulesSource, /match \/team_webhooks\/\{teamId\}/);
+assert.match(rulesSource, /isValidTeamWebhook\(/);
+assert.match(rulesSource, /match \/announcement_webhook\/\{docId\}/);
+assert.match(rulesSource, /isValidAnnouncementWebhook\(/);
+assert.match(rulesSource, /isValidWebhookUrl\(/);
+assert.match(rulesSource, /allow list: if isAdmin\(\);/);
+assert.match(rulesSource, /allow list: if isAdmin\(\) \|\| isTL\(\);/);
+
+assert.equal(
+  isMissingBackendEndpointResponse(404, 'text/html', '<!DOCTYPE html><html></html>'),
+  true
+);
+assert.equal(isMissingBackendEndpointResponse(404, 'text/plain', 'Not Found'), true);
+assert.equal(isMissingBackendEndpointResponse(405, '', ''), true);
+assert.equal(isMissingBackendEndpointResponse(200, 'text/html', '<html><body>SPA</body></html>'), true);
+assert.equal(
+  isMissingBackendEndpointResponse(
+    401,
+    'application/json',
+    '{"error":"กรุณาเข้าสู่ระบบใหม่ก่อนทำรายการ"}'
+  ),
+  false
+);
+assert.equal(
+  isMissingBackendEndpointResponse(403, 'application/json', '{"error":"เฉพาะ Admin เท่านั้น"}'),
+  false
+);
+assert.equal(
+  isMissingBackendEndpointResponse(
+    404,
+    'application/json',
+    '{"ok":false,"error":"ยังไม่ได้ตั้งค่า Webhook สำหรับทีมนี้"}'
+  ),
+  false
+);
+assert.equal(
+  isMissingBackendEndpointResponse(200, 'application/json', '{"webhooks":[]}'),
+  false
+);
+
+assert.equal(
+  detectWebhookPlatformClient('https://open.larksuite.com/open-apis/bot/v2/hook/abc123456'),
+  'lark'
+);
+assert.equal(
+  detectWebhookPlatformClient('https://discord.com/api/webhooks/123/abc'),
+  'discord'
+);
+assert.equal(
+  maskWebhookUrlClient('https://open.larksuite.com/open-apis/bot/v2/hook/abcdef123456'),
+  'https://open.larksuite.com/open-apis/bot/v2/hook/...3456'
+);
+assert.throws(() => validateClientWebhookUrl('http://open.larksuite.com/open-apis/bot/v2/hook/abc'));
+assert.throws(() => validateClientWebhookUrl('https://localhost/webhook'));
+assert.throws(() => validateClientWebhookUrl('https://open.larksuite.com/has space'));
+assert.equal(
+  validateClientWebhookUrl('https://open.larksuite.com/open-apis/bot/v2/hook/abc123456'),
+  'https://open.larksuite.com/open-apis/bot/v2/hook/abc123456'
+);
+
 console.log(
-  'Verified all Firestore rule invariants, partial-update guards, append-only activity audit logs, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring, FAQ & Category rules, Team Announcement Banner rules, TL+ service guards, AttachmentImage diagnostics, upload classification, and Hybrid Instant FAQ engine.'
+  'Verified all Firestore rule invariants, partial-update guards, append-only activity audit logs, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring & Firestore static fallback, FAQ & Category rules, Team Announcement Banner rules, TL+ service guards, AttachmentImage diagnostics, upload classification, and Hybrid Instant FAQ engine.'
 );

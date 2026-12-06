@@ -326,6 +326,102 @@ service cloud.firestore {
         data.updated_at is timestamp;
     }
 
+    function isValidWebhookPlatform(platform) {
+      return platform in ['lark', 'discord', 'slack', 'google_chat', 'custom'];
+    }
+
+    function isValidWebhookUrl(url) {
+      return url is string &&
+        url.size() >= 10 &&
+        url.size() <= 1024 &&
+        url.matches('^https://[^\\s]+$');
+    }
+
+    function isValidWebhookEventType(ev) {
+      return ev in [
+        'escalation',
+        'mention',
+        'sla_due',
+        'sla_overdue',
+        'case_created',
+        'escalation_outcome',
+        'note_added',
+        'case_status_changed'
+      ];
+    }
+
+    function isValidWebhookEvents(list) {
+      return list is list &&
+        list.size() <= 8 &&
+        (list.size() < 1 || isValidWebhookEventType(list[0])) &&
+        (list.size() < 2 || isValidWebhookEventType(list[1])) &&
+        (list.size() < 3 || isValidWebhookEventType(list[2])) &&
+        (list.size() < 4 || isValidWebhookEventType(list[3])) &&
+        (list.size() < 5 || isValidWebhookEventType(list[4])) &&
+        (list.size() < 6 || isValidWebhookEventType(list[5])) &&
+        (list.size() < 7 || isValidWebhookEventType(list[6])) &&
+        (list.size() < 8 || isValidWebhookEventType(list[7]));
+    }
+
+    function isValidWebhookLastStatus(status) {
+      return status in ['', 'success', 'error'];
+    }
+
+    function isValidTeamWebhook(data, docId) {
+      return data.keys().hasAll([
+          'team_id', 'webhook_url', 'masked_url', 'platform', 'has_secret',
+          'enabled', 'events', 'last_status', 'last_error', 'last_sent_at',
+          'updated_by', 'created_at', 'updated_at'
+        ]) &&
+        data.keys().hasOnly([
+          'team_id', 'webhook_url', 'masked_url', 'platform', 'has_secret',
+          'enabled', 'events', 'last_status', 'last_error', 'last_sent_at',
+          'updated_by', 'created_at', 'updated_at'
+        ]) &&
+        isValidId(data.team_id) &&
+        data.team_id == docId &&
+        isValidWebhookUrl(data.webhook_url) &&
+        data.masked_url is string && data.masked_url.size() >= 1 && data.masked_url.size() <= 1024 &&
+        isValidWebhookPlatform(data.platform) &&
+        data.has_secret is bool &&
+        data.enabled is bool &&
+        isValidWebhookEvents(data.events) &&
+        isValidWebhookLastStatus(data.last_status) &&
+        data.last_error is string && data.last_error.size() <= 300 &&
+        data.last_sent_at is string && data.last_sent_at.size() <= 64 &&
+        isValidId(data.updated_by) &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidAnnouncementWebhook(data, docId) {
+      return data.keys().hasAll([
+          'id', 'channel_name', 'webhook_url', 'masked_url', 'platform', 'has_secret',
+          'enabled', 'last_status', 'last_error', 'last_sent_at',
+          'updated_by', 'created_at', 'updated_at'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'channel_name', 'webhook_url', 'masked_url', 'platform', 'has_secret',
+          'enabled', 'last_status', 'last_error', 'last_sent_at',
+          'updated_by', 'created_at', 'updated_at'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == docId &&
+        docId == 'default' &&
+        data.channel_name is string && data.channel_name.size() >= 1 && data.channel_name.size() <= 100 &&
+        isValidWebhookUrl(data.webhook_url) &&
+        data.masked_url is string && data.masked_url.size() >= 1 && data.masked_url.size() <= 1024 &&
+        isValidWebhookPlatform(data.platform) &&
+        data.has_secret is bool &&
+        data.enabled is bool &&
+        isValidWebhookLastStatus(data.last_status) &&
+        data.last_error is string && data.last_error.size() <= 300 &&
+        data.last_sent_at is string && data.last_sent_at.size() <= 64 &&
+        isValidId(data.updated_by) &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
     function isMentionedOnCase(caseData) {
       return (
         ('mentioned_user_ids' in caseData &&
@@ -1443,6 +1539,53 @@ service cloud.firestore {
           'updated_by', 'updated_by_name', 'updated_at'
         ]);
       allow delete: if (isAdmin() || isTL()) && isValidId(announcementId);
+    }
+
+    // Admin-only Team Webhook configurations (fallback when Node.js SQLite backend is unavailable)
+    match /team_webhooks/{teamId} {
+      allow get: if isAdmin() && isValidId(teamId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(teamId) &&
+        isValidTeamWebhook(incoming(), teamId) &&
+        incoming().updated_by == request.auth.uid &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time &&
+        exists(/databases/$(database)/documents/teams/$(teamId));
+      allow update: if isAdmin() && isValidId(teamId) &&
+        isValidTeamWebhook(incoming(), teamId) &&
+        incoming().team_id == existing().team_id &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_by == request.auth.uid &&
+        incoming().updated_at == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'webhook_url', 'masked_url', 'platform', 'has_secret',
+          'enabled', 'events', 'last_status', 'last_error', 'last_sent_at',
+          'updated_by', 'updated_at'
+        ]);
+      allow delete: if isAdmin() && isValidId(teamId);
+    }
+
+    // Dedicated Announcement Webhook configuration (managed exclusively by Admin & TL)
+    match /announcement_webhook/{docId} {
+      allow get: if (isAdmin() || isTL()) && isValidId(docId) && docId == 'default';
+      allow list: if isAdmin() || isTL();
+      allow create: if (isAdmin() || isTL()) && isValidId(docId) && docId == 'default' &&
+        isValidAnnouncementWebhook(incoming(), docId) &&
+        incoming().updated_by == request.auth.uid &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time;
+      allow update: if (isAdmin() || isTL()) && isValidId(docId) && docId == 'default' &&
+        isValidAnnouncementWebhook(incoming(), docId) &&
+        incoming().id == existing().id &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_by == request.auth.uid &&
+        incoming().updated_at == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'channel_name', 'webhook_url', 'masked_url', 'platform', 'has_secret',
+          'enabled', 'last_status', 'last_error', 'last_sent_at',
+          'updated_by', 'updated_at'
+        ]);
+      allow delete: if (isAdmin() || isTL()) && isValidId(docId) && docId == 'default';
     }
   }
 }

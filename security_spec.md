@@ -14,6 +14,8 @@
 11. **TL+ Exclusive FAQ & Category Management**: Only active Team Leaders (`tl`) and Admins (`admin`) may create, update, or delete `/faqs/{faqId}` and `/faq_categories/{categoryId}`; active Agents may only read/list categories and non-archived FAQs.
 12. **Append-Only Case Activity Audit Trail**: Every case lifecycle event (`/cases/{caseId}/activity_logs/{logId}`) is strictly append-only (`allow update: if false;`). Subsequent edits may never overwrite or delete prior log records. Only Admins may delete individual log documents (`allow delete: if isAdmin() && isValidId(caseId) && isValidId(logId);`).
 13. **TL+ Exclusive Team Announcement Banner Management**: Only active Team Leaders (`tl`) and Admins (`admin`) may create, update, or delete `/team_announcements/{announcementId}`. Active Agents may only read/list active (`is_active == true`) announcements scoped to `'all'` or their own `userDoc().team_id`.
+14. **Admin-Only Team Webhook Configurations**: Only Admins (`admin`) may read, list, create, update, or delete `/team_webhooks/{teamId}`. Team Leaders and Agents have zero read or write access to team webhook configurations.
+15. **TL+ Exclusive Announcement Webhook Configuration**: Only active Team Leaders (`tl`) and Admins (`admin`) may read, list, create, update, or delete `/announcement_webhook/default`. Agents have zero read or write access.
 
 ## 2. The "Dirty Dozen+" Adversarial Payloads
 1. **Unverified Email Admin Spoof**: Sign in with `email: "tanawin.wat@gmail.com"`, `email_verified: false` -> attempt to write `/teams/hack` -> MUST return `PERMISSION_DENIED`.
@@ -44,3 +46,7 @@
 26. **Unauthorized Announcement Mutation (Agent)**: Active Agent attempts `create`, `update`, or `delete` on `/team_announcements/{announcementId}` -> MUST return `PERMISSION_DENIED` (Admin & TL only).
 27. **Cross-Team / Inactive Announcement Read (Agent)**: Active Agent in `line_oa` attempts `get` or `list` on `/team_announcements` where `is_active == false` or `scope_team_id == "call"` -> MUST return `PERMISSION_DENIED`.
 28. **Announcement Schema / Shadow Field / Spoofed Author Injection**: TL attempts `create` on `/team_announcements/{announcementId}` with invalid `severity`, non-existent `scope_team_id != 'all'`, forged `created_by`, or extra shadow field -> MUST return `PERMISSION_DENIED`.
+29. **Unauthorized Team Webhook Access (Agent/TL)**: Active Agent or Team Leader attempts `get`, `list`, `create`, `update`, or `delete` on `/team_webhooks/{teamId}` -> MUST return `PERMISSION_DENIED` (Admin only).
+30. **Team Webhook URL / Schema / Shadow Field Injection**: Admin attempts `create` on `/team_webhooks/{teamId}` with non-HTTPS `webhook_url`, non-existent `team_id`, invalid event type, forged `updated_by`, backdated timestamp, or unknown extra field -> MUST return `PERMISSION_DENIED`.
+31. **Unauthorized Announcement Webhook Access / Schema Spoof**: Active Agent attempts `get`, `list`, `create`, `update`, or `delete` on `/announcement_webhook/default`, or TL attempts to write a docId other than `'default'` or non-HTTPS URL -> MUST return `PERMISSION_DENIED`.
+

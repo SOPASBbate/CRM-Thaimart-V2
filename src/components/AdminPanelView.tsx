@@ -22,6 +22,7 @@ import {
   deletePositionDoc,
   deleteStaffMemberDoc,
   deleteTeamDoc,
+  formatActionErrorMessage,
   updateStaffMemberDoc,
 } from '../lib/firestoreService.ts';
 import { formatThaiDateTime, getRoleLabel } from '../lib/sla.ts';
@@ -35,6 +36,7 @@ import {
   deleteAnnouncementWebhook,
   fetchAdminTeamWebhooks,
   fetchAnnouncementWebhook,
+  isWebhookStaticFallbackMode,
   saveAdminTeamWebhook,
   saveAnnouncementWebhook,
   testAdminTeamWebhook,
@@ -118,6 +120,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [annWhBusy, setAnnWhBusy] = useState(false);
 
   const [webhooksReloadNonce, setWebhooksReloadNonce] = useState(0);
+  const [webhookStaticFallback, setWebhookStaticFallback] = useState(false);
 
   useEffect(() => {
     if (tab !== 'webhooks') return;
@@ -134,10 +137,15 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         if (annCfg) {
           setAnnWebhook(annCfg);
         }
+        setWebhookStaticFallback(
+          isWebhookStaticFallbackMode() ||
+            list.some((w) => w.storage_source === 'firestore') ||
+            annCfg?.storage_source === 'firestore'
+        );
       })
       .catch((err) => {
         if (active) {
-          setError(err instanceof Error ? err.message : 'ไม่สามารถโหลดการตั้งค่า Webhook ได้');
+          setError(formatActionErrorMessage(err, 'ไม่สามารถโหลดการตั้งค่า Webhook ได้'));
         }
       })
       .finally(() => {
@@ -343,9 +351,12 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setWhUrlInput('');
       setWhSecretInput('');
       setWhClearSecret(false);
+      setWebhookStaticFallback(
+        isWebhookStaticFallbackMode() || saved.storage_source === 'firestore'
+      );
       setSuccessMsg(`บันทึกการตั้งค่า Webhook สำหรับทีม "${team.name}" เรียบร้อยแล้ว`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ไม่สามารถบันทึกการตั้งค่า Webhook ได้');
+      setError(formatActionErrorMessage(err, 'ไม่สามารถบันทึกการตั้งค่า Webhook ได้'));
     } finally {
       setWhBusyTeamId(null);
     }
@@ -357,6 +368,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setWhBusyTeamId(team.id);
     try {
       const res = await testAdminTeamWebhook(team.id, team.name);
+      setWebhookStaticFallback(isWebhookStaticFallbackMode());
       if (res.webhook) {
         setWebhooks((prev) => {
           const filtered = prev.filter((w) => w.team_id !== team.id);
@@ -369,7 +381,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         setError(res.error || `ทดสอบส่ง Webhook ของทีม "${team.name}" ไม่สำเร็จ`);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ไม่สามารถทดสอบส่ง Webhook ได้');
+      setError(formatActionErrorMessage(err, 'ไม่สามารถทดสอบส่ง Webhook ได้'));
     } finally {
       setWhBusyTeamId(null);
     }
@@ -381,13 +393,14 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setWhBusyTeamId(team.id);
     try {
       await deleteAdminTeamWebhook(team.id);
+      setWebhookStaticFallback(isWebhookStaticFallbackMode());
       setWebhooks((prev) => prev.filter((w) => w.team_id !== team.id));
       if (editingWebhookTeamId === team.id) {
         setEditingWebhookTeamId(null);
       }
       setSuccessMsg(`ลบการเชื่อมต่อ Webhook ของทีม "${team.name}" เรียบร้อยแล้ว`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ไม่สามารถลบ Webhook ได้');
+      setError(formatActionErrorMessage(err, 'ไม่สามารถลบ Webhook ได้'));
     } finally {
       setWhBusyTeamId(null);
     }
@@ -434,9 +447,12 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setAnnWhUrlInput('');
       setAnnWhSecretInput('');
       setAnnWhClearSecret(false);
+      setWebhookStaticFallback(
+        isWebhookStaticFallbackMode() || saved.storage_source === 'firestore'
+      );
       setSuccessMsg('บันทึก Webhook สำหรับกลุ่มประกาศทีม (แยกจากเคส) เรียบร้อยแล้ว');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ไม่สามารถบันทึก Webhook ประกาศทีมได้');
+      setError(formatActionErrorMessage(err, 'ไม่สามารถบันทึก Webhook ประกาศทีมได้'));
     } finally {
       setAnnWhBusy(false);
     }
@@ -448,6 +464,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setAnnWhBusy(true);
     try {
       const res = await testAnnouncementWebhook();
+      setWebhookStaticFallback(isWebhookStaticFallbackMode());
       if (res.webhook) setAnnWebhook(res.webhook);
       if (res.ok) {
         setSuccessMsg('ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมสำเร็จแล้ว');
@@ -455,7 +472,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         setError(res.error || 'ทดสอบส่งเข้ากลุ่มประกาศทีมไม่สำเร็จ');
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้');
+      setError(formatActionErrorMessage(err, 'ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้'));
     } finally {
       setAnnWhBusy(false);
     }
@@ -467,6 +484,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setAnnWhBusy(true);
     try {
       await deleteAnnouncementWebhook();
+      setWebhookStaticFallback(isWebhookStaticFallbackMode());
       setAnnWebhook({
         has_webhook: false,
         channel_name: '',
@@ -482,7 +500,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setEditingAnnWebhook(false);
       setSuccessMsg('ลบการเชื่อมต่อกลุ่มประกาศทีมเรียบร้อยแล้ว');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'ไม่สามารถลบ Webhook ประกาศทีมได้');
+      setError(formatActionErrorMessage(err, 'ไม่สามารถลบ Webhook ประกาศทีมได้'));
     } finally {
       setAnnWhBusy(false);
     }
@@ -1006,6 +1024,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             <p className="text-xs text-slate-600 leading-relaxed">
               รองรับ <span className="font-semibold text-slate-800">Lark / Feishu Custom Bot</span> (แสดงผลเป็น Interactive Card พร้อมสีแยกตามเหตุการณ์และรองรับ Signing Secret) รวมถึง Discord, Slack, Google Chat หรือ Custom HTTPS Webhook โดยเก็บ URL และ Secret ไว้บนเซิร์ฟเวอร์อย่างปลอดภัย
             </p>
+            {webhookStaticFallback && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 leading-relaxed">
+                ขณะนี้เว็บทำงานในโหมดฐานข้อมูลคลาวด์ (Static Fallback): สามารถเพิ่ม/แก้ไข/ลบ URL และตั้งค่าเหตุการณ์ได้ตามปกติโดยจัดเก็บบน Firestore (ไม่มี Error 404) แต่การยิงข้อความจริงเข้า Lark, Discord, Slack และการใช้ Signing Secret จำเป็นต้องเปิดใช้งานผ่านเซิร์ฟเวอร์ Node.js (`server.ts`)
+              </div>
+            )}
           </div>
 
           {loadingWebhooks ? (

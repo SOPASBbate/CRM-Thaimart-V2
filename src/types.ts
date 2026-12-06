@@ -327,6 +327,7 @@ export interface TeamWebhookConfig {
   last_error: string;
   last_sent_at: string | null;
   updated_at: string | null;
+  storage_source?: 'server' | 'firestore';
 }
 
 export type FaqTone = 'official_chat' | 'official_comment';
@@ -421,4 +422,5 @@ export interface AnnouncementWebhookConfig {
   last_error: string;
   last_sent_at: string | null;
   updated_at: string | null;
+  storage_source?: 'server' | 'firestore';
 }
