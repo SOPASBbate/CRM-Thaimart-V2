@@ -18,11 +18,12 @@ import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
 import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { formatActionErrorMessage } from '../lib/firestoreService.ts';
 import {
+  compareSlaDueAt,
   computeAlertStage,
   computeClosedCaseRetention,
   computeLiveSlaState,
   formatSlaCountdown,
-  formatThaiDate,
+  formatSlaDateTime,
   getSlaLabel,
   getStatusLabel,
   needsUserAck,
@@ -191,12 +192,12 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
     })
     .sort((a, b) => {
       if (sortOrder === 'sla_desc') {
-        return toLocalDateInput(b.sla_due_at).localeCompare(toLocalDateInput(a.sla_due_at));
+        return compareSlaDueAt(b.sla_due_at, a.sla_due_at);
       }
       if (sortOrder === 'updated_desc') {
         return (b.updated_at || '').localeCompare(a.updated_at || '');
       }
-      return toLocalDateInput(a.sla_due_at).localeCompare(toLocalDateInput(b.sla_due_at));
+      return compareSlaDueAt(a.sla_due_at, b.sla_due_at);
     });
 
   const handleExportCsv = () => {
@@ -212,7 +213,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
       'รายละเอียด',
       'สถานะงาน',
       'สถานะ SLA',
-      'วันครบกำหนด SLA',
+      'วันและเวลาครบกำหนด SLA',
       'ทีม / แผนก',
       'ผู้รับเรื่อง',
       'วันที่สร้าง',
@@ -231,7 +232,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
           item.details ?? '',
           getStatusLabel(item.status),
           getSlaLabel(liveSla),
-          toLocalDateInput(item.sla_due_at),
+          formatSlaDateTime(item.sla_due_at),
           item.team_name,
           item.assignee_name,
           toLocalDateInput(item.created_at),
@@ -507,7 +508,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
                   <th className="py-3 pl-5 pr-3">เลขเคส / สถานะ</th>
                   <th className="py-3 px-3">รายละเอียดปัญหา &amp; บันทึก</th>
                   <th className="py-3 px-3">ทีม / ผู้รับเรื่อง</th>
-                  <th className="py-3 px-3">SLA (วันครบกำหนด)</th>
+                  <th className="py-3 px-3">SLA (วันและเวลาครบกำหนด)</th>
                   <th className="py-3 pl-3 pr-5 text-right">จัดการ</th>
                 </tr>
               </thead>
@@ -644,7 +645,7 @@ export const CaseListView: React.FC<CaseListViewProps> = ({
                           <span>{getSlaLabel(liveSla)}</span>
                         </div>
                         <div className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
-                          {formatThaiDate(item.sla_due_at)}
+                          {formatSlaDateTime(item.sla_due_at)}
                         </div>
                         <div className="text-xs text-slate-500 tabular-nums mt-0.5">
                           {countdown}

@@ -43,7 +43,15 @@ import {
   normalizeCaseUrl,
   resolveCaseLinkDisplay,
 } from './caseLink.ts';
-import { computeAlertStage, computeLiveSlaState, needsUserAck, toLocalDateInput } from './sla.ts';
+import {
+  compareSlaDueAt,
+  computeAlertStage,
+  computeLiveSlaState,
+  formatSlaWebhookText,
+  needsUserAck,
+  normalizeSlaDateTimeInput,
+  toLocalDateInput,
+} from './sla.ts';
 import { dispatchTeamWebhook } from './webhookService.ts';
 import type {
   AckHistoryEntry,
@@ -1009,20 +1017,21 @@ export function enrichCasesForUser(
 ): CaseItem[] {
   const todayStr = toLocalDateInput(nowMs);
   const ackStagesMap = new Map<string, AlertStage[]>();
-  const ackDatesMap = new Map<string, Set<string>>();
+  const ackDatesByCaseAndSla = new Map<string, Set<string>>();
 
   for (const ack of myAcks) {
-    const stageKey = `${ack.case_id}:${toLocalDateInput(ack.sla_due_at)}`;
+    const ackSlaNorm = normalizeSlaDateTimeInput(ack.sla_due_at) || ack.sla_due_at.trim();
+    const stageKey = `${ack.case_id}:${ackSlaNorm}`;
     const list = ackStagesMap.get(stageKey) ?? [];
     list.push(ack.ack_stage);
     ackStagesMap.set(stageKey, list);
 
     const ackDate = toLocalDateInput(ack.ack_at);
     if (ackDate) {
-      let dateSet = ackDatesMap.get(ack.case_id);
+      let dateSet = ackDatesByCaseAndSla.get(stageKey);
       if (!dateSet) {
         dateSet = new Set<string>();
-        ackDatesMap.set(ack.case_id, dateSet);
+        ackDatesByCaseAndSla.set(stageKey, dateSet);
       }
       dateSet.add(ackDate);
     }
@@ -1031,8 +1040,10 @@ export function enrichCasesForUser(
   const enriched = rawCases.map((row): CaseItem => {
     const slaState = computeLiveSlaState(row.sla_due_at, row.status, nowMs);
     const alertStage = computeAlertStage(row.sla_due_at, row.status, nowMs);
-    const myAckStages = ackStagesMap.get(`${row.id}:${toLocalDateInput(row.sla_due_at)}`) ?? [];
-    const myAckDates = Array.from(ackDatesMap.get(row.id) ?? []);
+    const rowSlaNorm = normalizeSlaDateTimeInput(row.sla_due_at) || row.sla_due_at.trim();
+    const rowKey = `${row.id}:${rowSlaNorm}`;
+    const myAckStages = ackStagesMap.get(rowKey) ?? [];
+    const myAckDates = Array.from(ackDatesByCaseAndSla.get(rowKey) ?? []);
     const needsAck = Boolean(alertStage && todayStr && !myAckDates.includes(todayStr));
 
     return {
@@ -1049,7 +1060,7 @@ export function enrichCasesForUser(
   enriched.sort((a, b) => {
     if (a.status === 'done' && b.status !== 'done') return 1;
     if (a.status !== 'done' && b.status === 'done') return -1;
-    return toLocalDateInput(a.sla_due_at).localeCompare(toLocalDateInput(b.sla_due_at));
+    return compareSlaDueAt(a.sla_due_at, b.sla_due_at);
   });
 
   return enriched;
@@ -1405,9 +1416,9 @@ export async function createCaseDoc(
     authUser.username?.trim().slice(0, 120) ||
     'ผู้ใช้งาน';
 
-  const safeSlaDueAt = input.sla_due_at.trim().slice(0, 64);
+  const safeSlaDueAt = (normalizeSlaDateTimeInput(input.sla_due_at) || input.sla_due_at.trim()).slice(0, 64);
   if (safeSlaDueAt.length < 10) {
-    throw new Error('รูปแบบวันครบกำหนด SLA ไม่ถูกต้อง');
+    throw new Error('รูปแบบวันและเวลาครบกำหนด SLA ไม่ถูกต้อง');
   }
 
   const requestedId = typeof input.id === 'string' ? input.id.trim() : '';
@@ -1494,7 +1505,7 @@ export async function createCaseDoc(
     caseNo: caseNo.slice(0, 200),
     caseUrl: resolvedCaseUrl,
     issueSummary,
-    slaDueAt: safeSlaDueAt,
+    slaDueAt: formatSlaWebhookText(safeSlaDueAt).slice(0, 64),
     actorName: safeAssigneeName,
     notePreview: details.slice(0, 400),
     extraInfo: `${safeAssigneeName} เปิดเคสใหม่ ${caseNo} (${formatCaseStatusThai(input.status)})`,
@@ -1536,9 +1547,10 @@ export async function updateCaseDoc(
         : editingCase.resolved_at
       : '';
 
-  const safeSlaDueAt = (input.sla_due_at ?? editingCase.sla_due_at).trim().slice(0, 64);
+  const rawNextSla = (input.sla_due_at ?? editingCase.sla_due_at).trim();
+  const safeSlaDueAt = (normalizeSlaDateTimeInput(rawNextSla) || rawNextSla).slice(0, 64);
   if (safeSlaDueAt.length < 10) {
-    throw new Error('รูปแบบวันครบกำหนด SLA ไม่ถูกต้อง');
+    throw new Error('รูปแบบวันและเวลาครบกำหนด SLA ไม่ถูกต้อง');
   }
 
   const payload: Record<string, unknown> = {
@@ -1686,8 +1698,8 @@ export async function updateCaseDoc(
   }
 
   const statusChanged = editingCase.status !== nextStatus;
-  const prevSlaNorm = toLocalDateInput(editingCase.sla_due_at) || editingCase.sla_due_at.trim();
-  const nextSlaNorm = toLocalDateInput(safeSlaDueAt) || safeSlaDueAt;
+  const prevSlaNorm = normalizeSlaDateTimeInput(editingCase.sla_due_at) || editingCase.sla_due_at.trim();
+  const nextSlaNorm = normalizeSlaDateTimeInput(safeSlaDueAt) || safeSlaDueAt;
   const slaChanged = prevSlaNorm !== nextSlaNorm;
 
   const batch = writeBatch(db);
@@ -1724,12 +1736,12 @@ export async function updateCaseDoc(
     queueCaseActivityLog(batch, editingCase.id, {
       actionType: 'sla_changed',
       actor: authUser,
-      title: 'ปรับวันครบกำหนด SLA',
-      summary: `เปลี่ยนวันครบกำหนด SLA โดยตรงจากหน้าแก้ไขเคส`,
+      title: 'ปรับวันและเวลาครบกำหนด SLA',
+      summary: `เปลี่ยนวันและเวลาครบกำหนด SLA โดยตรงจากหน้าแก้ไขเคส`,
       changes: [
         {
           field: 'sla_due_at',
-          label: 'วันครบกำหนด SLA',
+          label: 'วันและเวลาครบกำหนด SLA',
           old_value: prevSlaNorm,
           new_value: nextSlaNorm,
         },
@@ -1787,7 +1799,7 @@ export async function updateCaseDoc(
         caseNo: resolvedCaseNo || editingCase.id,
         caseUrl: resolvedCaseUrl,
         issueSummary: resolvedSummary,
-        slaDueAt: nextSlaNorm.slice(0, 64),
+        slaDueAt: formatSlaWebhookText(nextSlaNorm).slice(0, 64),
         actorName: actorDisplay,
         extraInfo: `${actorDisplay} เปลี่ยนสถานะเคส ${resolvedCaseNo} จาก "${oldStatusLabel}" เป็น "${newStatusLabel}"`,
         dedupKey: `status:${editingCase.id}:${nextStatus}:${Date.now()}`,
@@ -1909,7 +1921,7 @@ export async function acknowledgeCaseForUser(
     authUser.username?.trim().slice(0, 120) ||
     'ผู้ใช้งาน';
   const safeSlaDueAt =
-    (toLocalDateInput(caseItem.sla_due_at) || caseItem.sla_due_at).slice(0, 64) || ackDate;
+    (normalizeSlaDateTimeInput(caseItem.sla_due_at) || caseItem.sla_due_at).slice(0, 64) || ackDate;
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'users', authUser.uid, 'case_acks', ackKey), {
@@ -2001,7 +2013,7 @@ export async function acknowledgeCasesBulkForUser(
       const ackKey = `${item.id}_${ackDate}`;
       const ackHistoryRef = doc(collection(db, 'cases', item.id, 'acknowledgments'));
       const safeSlaDueAt =
-        (toLocalDateInput(item.sla_due_at) || item.sla_due_at).slice(0, 64) || ackDate;
+        (normalizeSlaDateTimeInput(item.sla_due_at) || item.sla_due_at).slice(0, 64) || ackDate;
 
       batch.set(doc(db, 'users', authUser.uid, 'case_acks', ackKey), {
         id: ackKey,
@@ -2589,13 +2601,13 @@ export async function createInternalNoteDoc(
   let prevSla = '';
   let nextSla = '';
   if (input.adjustSla) {
-    prevSla = toLocalDateInput(caseItem.sla_due_at) || caseItem.sla_due_at.slice(0, 64);
-    nextSla = toLocalDateInput(input.newSlaDueAt ?? '');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextSla)) {
-      throw new Error('กรุณาระบุวันครบกำหนด SLA ใหม่ให้ถูกต้อง');
+    prevSla = normalizeSlaDateTimeInput(caseItem.sla_due_at) || caseItem.sla_due_at.slice(0, 64);
+    nextSla = normalizeSlaDateTimeInput(input.newSlaDueAt ?? '');
+    if (nextSla.length < 10) {
+      throw new Error('กรุณาระบุวันและเวลาครบกำหนด SLA ใหม่ให้ถูกต้อง');
     }
     if (nextSla === prevSla) {
-      throw new Error('วันครบกำหนด SLA ใหม่ต้องแตกต่างจากวันเดิม');
+      throw new Error('วันและเวลาครบกำหนด SLA ใหม่ต้องแตกต่างจากเดิม');
     }
   }
 
@@ -2739,9 +2751,10 @@ export async function createInternalNoteDoc(
     ).slice(0, 400);
     const resolvedCaseNoForWebhook = caseItem.case_no.trim().slice(0, 200) || caseItem.id;
     const resolvedSummaryForWebhook = caseItem.issue_summary.trim().slice(0, 300);
-    const resolvedSlaForWebhook = (
-      input.adjustSla ? nextSla : toLocalDateInput(caseItem.sla_due_at) || caseItem.sla_due_at
-    ).slice(0, 64);
+    const resolvedSlaRaw = input.adjustSla
+      ? nextSla
+      : normalizeSlaDateTimeInput(caseItem.sla_due_at) || caseItem.sla_due_at;
+    const resolvedSlaForWebhook = formatSlaWebhookText(resolvedSlaRaw).slice(0, 64);
     const ownerTeamId = String(freshCaseData?.team_id ?? caseItem.team_id ?? '').trim();
 
     void (async () => {
@@ -2783,7 +2796,7 @@ export async function createInternalNoteDoc(
           actorName: safeAuthorName,
           notePreview: webhookNotePreview,
           extraInfo: input.adjustSla
-            ? `${safeAuthorName} บันทึก Internal Note พร้อมปรับ SLA เป็น ${nextSla} ในเคส ${resolvedCaseNoForWebhook}`
+            ? `${safeAuthorName} บันทึก Internal Note พร้อมปรับ SLA เป็น ${formatSlaWebhookText(nextSla)} ในเคส ${resolvedCaseNoForWebhook}`
             : `${safeAuthorName} บันทึก Internal Note ใหม่ในเคส ${resolvedCaseNoForWebhook}`,
           dedupKey: `note_added:${noteRef.id}`,
         });
@@ -2908,10 +2921,10 @@ export async function updateInternalNoteDoc(
   }
 
   const nextSla = note.sla_changed
-    ? toLocalDateInput(input.newSlaDueAt ?? note.new_sla_due_at)
+    ? normalizeSlaDateTimeInput(input.newSlaDueAt ?? note.new_sla_due_at)
     : '';
-  if (note.sla_changed && !/^\d{4}-\d{2}-\d{2}$/.test(nextSla)) {
-    throw new Error('กรุณาระบุวันครบกำหนด SLA ให้ถูกต้อง');
+  if (note.sla_changed && nextSla.length < 10) {
+    throw new Error('กรุณาระบุวันและเวลาครบกำหนด SLA ให้ถูกต้อง');
   }
 
   const attachmentsChanged =
@@ -3104,7 +3117,9 @@ export async function updateInternalNoteDoc(
           caseNo: caseItem.case_no.trim().slice(0, 200) || caseItem.id,
           caseUrl: resolvedCaseUrlForWebhook,
           issueSummary: caseItem.issue_summary.trim().slice(0, 300),
-          slaDueAt: (nextSla || toLocalDateInput(caseItem.sla_due_at) || caseItem.sla_due_at).slice(0, 64),
+          slaDueAt: formatSlaWebhookText(
+            nextSla || normalizeSlaDateTimeInput(caseItem.sla_due_at) || caseItem.sla_due_at
+          ).slice(0, 64),
           actorName: safeEditorName,
           notePreview: webhookNotePreview,
           dedupKey: `mention_edit:${note.id}:${logRef.id}`,
@@ -3407,7 +3422,7 @@ export async function createCaseEscalationDoc(
   const escLogRef = doc(db, 'cases', caseItem.id, 'escalation_logs', escRef.id);
   const caseRef = doc(db, 'cases', caseItem.id);
   const cleanNote = note.trim().slice(0, 500);
-  const slaDue = (toLocalDateInput(caseItem.sla_due_at) || caseItem.sla_due_at).slice(0, 64);
+  const slaDue = (normalizeSlaDateTimeInput(caseItem.sla_due_at) || caseItem.sla_due_at).slice(0, 64);
 
   const resolvedCaseUrl = resolveCaseLinkDisplay(caseItem.case_no, caseItem.case_url).url;
 
@@ -3489,7 +3504,7 @@ export async function createCaseEscalationDoc(
     caseNo: caseItem.case_no.slice(0, 200),
     caseUrl: resolvedCaseUrl ?? '',
     issueSummary: caseItem.issue_summary.slice(0, 300),
-    slaDueAt: slaDue,
+    slaDueAt: formatSlaWebhookText(slaDue).slice(0, 64),
     actorName: safeFromName,
     notePreview: cleanNote,
     extraInfo: `${safeFromName} (${safeFromTeamName}) ส่งต่อเคส ${caseItem.case_no} ถึง ${targetUser.display_name}`,
@@ -3551,7 +3566,7 @@ export async function acceptCaseEscalationDoc(esc: CaseEscalation): Promise<void
     caseNo: esc.case_no.slice(0, 200),
     caseUrl: resolvedCaseUrl,
     issueSummary: esc.issue_summary.slice(0, 300),
-    slaDueAt: esc.sla_due_at.slice(0, 64),
+    slaDueAt: formatSlaWebhookText(esc.sla_due_at).slice(0, 64),
     actorName: esc.to_user_name.slice(0, 120),
     extraInfo: `${esc.to_user_name} (${esc.to_team_name}) ตอบรับเคส ${esc.case_no} จากทีม ${esc.from_team_name} เรียบร้อยแล้ว`,
     dedupKey: `esc_outcome:accepted:${esc.id}`,
@@ -3619,7 +3634,7 @@ export async function rejectCaseEscalationDoc(
     caseNo: esc.case_no.slice(0, 200),
     caseUrl: resolvedCaseUrl,
     issueSummary: esc.issue_summary.slice(0, 300),
-    slaDueAt: esc.sla_due_at.slice(0, 64),
+    slaDueAt: formatSlaWebhookText(esc.sla_due_at).slice(0, 64),
     actorName: esc.to_user_name.slice(0, 120),
     notePreview: cleanReason,
     extraInfo: `${esc.to_user_name} (${esc.to_team_name}) ปฏิเสธ/ส่งคืนเคส ${esc.case_no} กลับมายังทีม ${esc.from_team_name}`,

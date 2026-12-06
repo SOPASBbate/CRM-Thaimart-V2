@@ -65,7 +65,9 @@ import {
 import {
   computeAlertStage,
   computeClosedCaseRetention,
+  formatSlaWebhookText,
   needsUserAck,
+  normalizeSlaDateTimeInput,
   toLocalDateInput,
 } from './lib/sla.ts';
 import { dispatchTeamWebhook } from './lib/webhookService.ts';
@@ -472,7 +474,7 @@ export default function App() {
     }
   }, [currentUser, unacknowledgedAlerts, nowMs]);
 
-  // Dispatch daily server-deduped SLA webhook alerts for open cases reaching due_today or overdue
+  // Dispatch daily server-deduped SLA webhook alerts only when configured SLA date & time is reached
   useEffect(() => {
     if (!currentUser || cases.length === 0) return;
     const todayStr = toLocalDateInput(nowMs);
@@ -482,7 +484,8 @@ export default function App() {
       if (item.status === 'done') continue;
       const stage = computeAlertStage(item.sla_due_at, item.status, nowMs);
       if (stage !== 'due_today' && stage !== 'overdue') continue;
-      const dedupKey = `sla:${item.id}:${todayStr}:${stage}`;
+      const normSla = normalizeSlaDateTimeInput(item.sla_due_at) || item.sla_due_at.trim();
+      const dedupKey = `sla:${item.id}:${normSla}:${todayStr}:${stage}`.slice(0, 180);
       if (dispatchedSlaWebhookKeysRef.current.has(dedupKey)) continue;
       dispatchedSlaWebhookKeysRef.current.add(dedupKey);
 
@@ -498,7 +501,7 @@ export default function App() {
         caseNo: item.case_no.slice(0, 200),
         caseUrl: resolveCaseLinkDisplay(item.case_no, item.case_url).url ?? '',
         issueSummary: item.issue_summary.slice(0, 300),
-        slaDueAt: toLocalDateInput(item.sla_due_at) || item.sla_due_at,
+        slaDueAt: formatSlaWebhookText(item.sla_due_at).slice(0, 64),
         actorName: item.assignee_name || currentUser.display_name,
         dedupKey,
       });

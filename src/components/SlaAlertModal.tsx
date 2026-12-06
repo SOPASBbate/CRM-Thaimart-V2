@@ -3,7 +3,7 @@ import { AlertTriangle, Bell, Check, Clock, ExternalLink, Volume2, VolumeX, X } 
 import { playBellChime, unlockAudio } from '../lib/bell.ts';
 import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
 import { formatActionErrorMessage } from '../lib/firestoreService.ts';
-import { computeAlertStage, formatSlaCountdown, formatThaiDate } from '../lib/sla.ts';
+import { computeAlertStage, formatSlaCountdown, formatSlaDateTime } from '../lib/sla.ts';
 import type { CaseItem } from '../types.ts';
 
 interface SlaAlertModalProps {
@@ -172,7 +172,7 @@ export const SlaAlertModal: React.FC<SlaAlertModalProps> = ({
                     </span>
                     <span className="text-slate-400" aria-hidden="true">·</span>
                     <span className="text-slate-500 tabular-nums">
-                      วันครบกำหนด: {formatThaiDate(item.sla_due_at)}
+                      ครบกำหนด: {formatSlaDateTime(item.sla_due_at)}
                     </span>
                   </div>
                 </div>
@@ -237,7 +237,7 @@ export const SlaAlertModal: React.FC<SlaAlertModalProps> = ({
                 แจ้งเตือน SLA ({alerts.length} รายการ)
               </h2>
               <p className="text-xs text-slate-500">
-                แจ้งเตือนเฉพาะวันที่ครบกำหนดและเกินวัน — หากกดรับทราบแล้วจะไม่แจ้งซ้ำภายในวันนั้น และจะแจ้งเตือนใหม่เมื่อข้ามวันแล้วกรณีเคสยังไม่ปิด
+                แจ้งเตือนเมื่อถึงวันและเวลาครบกำหนด SLA ที่ตั้งไว้ หรือเกินกำหนด — หากกดรับทราบแล้วจะไม่แจ้งซ้ำภายในวันนั้น และจะแจ้งเตือนใหม่เมื่อข้ามวันกรณีเคสยังไม่ปิด
               </p>
             </div>
           </div>
@@ -290,7 +290,7 @@ export const SlaAlertModal: React.FC<SlaAlertModalProps> = ({
             </div>
           )}
           {renderGroup('เกินวันครบกำหนด SLA แล้ว', overdueList, true)}
-          {renderGroup('ถึงวันครบกำหนด SLA วันนี้', dueTodayList, false)}
+          {renderGroup('ถึงกำหนด SLA ตามเวลาที่ตั้งไว้', dueTodayList, false)}
         </div>
 
         <div className="bg-white border-t border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-3">

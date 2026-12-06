@@ -52,11 +52,21 @@ assert.match(rulesSource, /list\.size\(\) == 0 \|\| \(list\.size\(\) >= 1 && isV
 
 // Verify SLA day-rollover & closed-case non-repeat behavior
 import {
+  combineSlaDateAndTime,
+  compareSlaDueAt,
   computeAlertStage,
   computeClosedCaseRetention,
+  computeDefaultSlaDateTime,
   computeLiveSlaState,
+  formatSlaCountdown,
+  formatSlaDateTime,
+  formatSlaWebhookText,
+  hasExplicitSlaTime,
   needsUserAck,
+  normalizeSlaDateTimeInput,
+  splitSlaDateAndTime,
   toLocalDateInput,
+  toLocalTimeInput,
 } from './src/lib/sla.ts';
 import {
   detectActiveMentionQuery,
@@ -164,6 +174,75 @@ const retentionActive = computeClosedCaseRetention('2026-11-20T00:00:00.000Z', '
 assert.ok(retentionActive && !retentionActive.isExpired);
 const retentionExpired = computeClosedCaseRetention('2026-11-01T00:00:00.000Z', 'done', makeLocalMs(2026, 11, 29, 10, 0));
 assert.ok(retentionExpired && retentionExpired.isExpired);
+
+// Verify SLA Date+Time parsing, normalization, formatting, sorting, and time-gated alerts
+assert.equal(hasExplicitSlaTime('2026-11-29'), false);
+assert.equal(hasExplicitSlaTime('2026-11-29T14:30'), true);
+assert.equal(normalizeSlaDateTimeInput('2026-11-29T14:30'), '2026-11-29T14:30');
+assert.equal(normalizeSlaDateTimeInput('2026-11-29 09:05'), '2026-11-29T09:05');
+assert.equal(normalizeSlaDateTimeInput('2026-11-29'), '2026-11-29');
+assert.equal(normalizeSlaDateTimeInput('2026-02-31T10:00'), '');
+assert.equal(normalizeSlaDateTimeInput('2026-11-29T25:00'), '');
+assert.equal(combineSlaDateAndTime('2026-11-29', '14:30'), '2026-11-29T14:30');
+assert.deepEqual(splitSlaDateAndTime('2026-11-29T14:30'), {
+  date: '2026-11-29',
+  time: '14:30',
+  hasTime: true,
+});
+assert.deepEqual(splitSlaDateAndTime('2026-11-29', '18:00'), {
+  date: '2026-11-29',
+  time: '18:00',
+  hasTime: false,
+});
+assert.equal(toLocalDateInput('2026-11-29T14:30'), '2026-11-29');
+assert.equal(toLocalTimeInput('2026-11-29T14:30'), '14:30');
+assert.equal(toLocalTimeInput('2026-11-29'), '');
+assert.match(formatSlaDateTime('2026-11-29T14:30'), /· 14:30 น\.$/);
+assert.match(formatSlaWebhookText('2026-11-29T14:30'), /· 14:30 น\.$/);
+assert.ok(computeDefaultSlaDateTime(0, makeLocalMs(2026, 11, 29, 10, 0)).startsWith('2026-11-29T'));
+assert.equal(computeDefaultSlaDateTime(1, makeLocalMs(2026, 11, 29, 10, 0)), '2026-11-30T18:00');
+
+// Timed SLA sorting compares exact timestamp (earlier time today comes first, legacy date-only at end of day)
+const orderedSlas = ['2026-11-29', '2026-11-29T16:00', '2026-11-29T09:15', '2026-11-30T08:00'].sort(
+  compareSlaDueAt
+);
+assert.deepEqual(orderedSlas, [
+  '2026-11-29T09:15',
+  '2026-11-29T16:00',
+  '2026-11-29',
+  '2026-11-30T08:00',
+]);
+
+// Timed SLA strictly holds BOTH in-app alerts AND Lark webhook stage until dueMs arrives
+const timedCase: CaseItem = {
+  ...baseCase,
+  sla_due_at: '2026-11-29T14:30',
+  my_ack_dates: [],
+};
+const t1400 = makeLocalMs(2026, 11, 29, 14, 0);
+const t1429 = makeLocalMs(2026, 11, 29, 14, 29);
+const t1430 = makeLocalMs(2026, 11, 29, 14, 30);
+const t1445 = makeLocalMs(2026, 11, 29, 14, 45);
+const tNextDay = makeLocalMs(2026, 11, 30, 0, 1);
+
+assert.equal(computeLiveSlaState('2026-11-29T14:30', 'in_progress', t1400), 'normal');
+assert.equal(computeAlertStage('2026-11-29T14:30', 'in_progress', t1400), null);
+assert.equal(needsUserAck(timedCase, t1400), false);
+assert.equal(formatSlaCountdown('2026-11-29T14:30', 'in_progress', t1400), 'วันนี้ 14:30 น. (อีก 30 นาที)');
+
+assert.equal(computeLiveSlaState('2026-11-29T14:30', 'in_progress', t1429), 'normal');
+assert.equal(computeAlertStage('2026-11-29T14:30', 'in_progress', t1429), null);
+assert.equal(needsUserAck(timedCase, t1429), false);
+
+assert.equal(computeLiveSlaState('2026-11-29T14:30', 'in_progress', t1430), 'due_today');
+assert.equal(computeAlertStage('2026-11-29T14:30', 'in_progress', t1430), 'due_today');
+assert.equal(needsUserAck(timedCase, t1430), true);
+assert.equal(formatSlaCountdown('2026-11-29T14:30', 'in_progress', t1430), 'ถึงกำหนดเวลา 14:30 น. แล้ว');
+
+assert.equal(formatSlaCountdown('2026-11-29T14:30', 'in_progress', t1445), 'ถึงกำหนด 14:30 น. (เลยมา 15 นาที)');
+assert.equal(computeLiveSlaState('2026-11-29T14:30', 'in_progress', tNextDay), 'overdue');
+assert.equal(computeAlertStage('2026-11-29T14:30', 'in_progress', tNextDay), 'overdue');
+assert.equal(computeAlertStage('2026-11-29T14:30', 'done', tNextDay), null);
 
 // Verify Unlimited Team & Individual @Mention resolution
 const mockTeams: Team[] = [
@@ -309,6 +388,7 @@ assert.match(rulesSource, /\(!\('attachments' in data\) \|\| data\.attachments =
 
 // Verify resolveLoginIdentifier behavior for synthetic @crmdesk.local and direct emails
 import {
+  enrichCasesForUser,
   formatActionErrorMessage,
   mergeCaseMentionIds,
   resolveLoginIdentifier,
@@ -718,6 +798,69 @@ assert.equal(
   'https://open.larksuite.com/open-apis/bot/v2/hook/abc123456'
 );
 
+// Verify App.tsx and firestoreService.ts preserve full SLA Date+Time & time-gated dedup keys
+assert.match(appSource, /const normSla = normalizeSlaDateTimeInput\(item\.sla_due_at\)/);
+assert.match(appSource, /dedupKey = `sla:\$\{item\.id\}:\$\{normSla\}:\$\{todayStr\}:\$\{stage\}`/);
+assert.match(appSource, /slaDueAt: formatSlaWebhookText\(item\.sla_due_at\)\.slice\(0, 64\)/);
+assert.match(serviceSource, /ackSlaNorm = normalizeSlaDateTimeInput\(ack\.sla_due_at\)/);
+assert.match(serviceSource, /rowSlaNorm = normalizeSlaDateTimeInput\(row\.sla_due_at\)/);
+assert.match(serviceSource, /compareSlaDueAt\(a\.sla_due_at, b\.sla_due_at\)/);
+
+// Runtime test: rescheduling SLA time on the same day holds alert until new time, then re-alerts
+const rawTimedCase = {
+  id: 'case_resched_1',
+  case_no: 'CASE-RESCHED',
+  shop_id: '',
+  issue_summary: 'ทดสอบเลื่อนเวลา SLA ในวันเดียวกัน',
+  details: '',
+  status: 'in_progress' as const,
+  team_id: 'line_oa',
+  team_name: 'Line OA',
+  assignee_id: 'u1',
+  assignee_name: 'CRM 1',
+  created_by: 'u1',
+  sla_due_at: '2026-11-29T10:00',
+  last_ack_at: null,
+  last_ack_by_name: null,
+  last_ack_level: null,
+  resolved_at: null,
+  created_at: '2026-11-29T08:00:00.000Z',
+  updated_at: '2026-11-29T08:00:00.000Z',
+};
+const ackAt1005 = [
+  {
+    id: 'case_resched_1_2026-11-29',
+    case_id: 'case_resched_1',
+    user_id: 'u1',
+    ack_stage: 'due_today' as const,
+    sla_due_at: '2026-11-29T10:00',
+    ack_at: new Date(makeLocalMs(2026, 11, 29, 10, 5)).toISOString(),
+  },
+];
+const beforeResched = enrichCasesForUser(
+  [rawTimedCase],
+  ackAt1005,
+  makeLocalMs(2026, 11, 29, 10, 10)
+)[0];
+assert.equal(beforeResched.needs_ack, false);
+
+const reschedCase = { ...rawTimedCase, sla_due_at: '2026-11-29T16:00' };
+const afterReschedBefore16 = enrichCasesForUser(
+  [reschedCase],
+  ackAt1005,
+  makeLocalMs(2026, 11, 29, 11, 0)
+)[0];
+assert.equal(afterReschedBefore16.sla_state, 'normal');
+assert.equal(afterReschedBefore16.needs_ack, false);
+
+const afterReschedAt16 = enrichCasesForUser(
+  [reschedCase],
+  ackAt1005,
+  makeLocalMs(2026, 11, 29, 16, 0)
+)[0];
+assert.equal(afterReschedAt16.sla_state, 'due_today');
+assert.equal(afterReschedAt16.needs_ack, true);
+
 console.log(
-  'Verified all Firestore rule invariants, partial-update guards, append-only activity audit logs, SLA day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring & Firestore static fallback, FAQ & Category rules, Team Announcement Banner rules, TL+ service guards, AttachmentImage diagnostics, upload classification, and Hybrid Instant FAQ engine.'
+  'Verified all Firestore rule invariants, partial-update guards, append-only activity audit logs, SLA Date+Time & day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring & Firestore static fallback, FAQ & Category rules, Team Announcement Banner rules, TL+ service guards, AttachmentImage diagnostics, upload classification, and Hybrid Instant FAQ engine.'
 );

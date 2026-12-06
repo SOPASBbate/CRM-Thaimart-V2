@@ -42,7 +42,7 @@ export const ALL_WEBHOOK_EVENTS: WebhookEventType[] = [
 export const WEBHOOK_EVENT_LABELS: Record<WebhookEventType, string> = {
   escalation: 'ส่งต่อเคส (Escalate)',
   mention: 'แท็ก @Mention ใน Internal Note',
-  sla_due: 'เคสถึงกำหนด SLA วันนี้',
+  sla_due: 'เคสถึงกำหนด SLA (ตามวันและเวลาที่ตั้ง)',
   sla_overdue: 'เคสเกินกำหนด SLA',
   case_created: 'เปิดเคสใหม่เข้าทีม',
   escalation_outcome: 'ตอบรับ / ปฏิเสธเคส Escalate',

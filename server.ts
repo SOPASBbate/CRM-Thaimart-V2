@@ -549,7 +549,7 @@ function formatWebhookEventTitle(eventType: WebhookEventType): string {
     case 'mention':
       return 'มีการแท็ก @Mention ใน Internal Note';
     case 'sla_due':
-      return 'เคสถึงกำหนด SLA วันนี้';
+      return 'เคสถึงกำหนด SLA';
     case 'sla_overdue':
       return 'เคสเกินกำหนด SLA';
     case 'case_created':
@@ -2384,8 +2384,12 @@ export async function createAppServer(
       const defaultMessages: Record<WebhookEventType, string> = {
         escalation: `มีการส่งต่อเคส ${caseNo} มายังทีมของคุณ`,
         mention: `${actorName} ได้แท็กทีมหรือผู้ร่วมงานในเคส ${caseNo}`,
-        sla_due: `เคส ${caseNo} ครบกำหนด SLA วันนี้`,
-        sla_overdue: `เคส ${caseNo} เกินกำหนด SLA แล้ว กรุณาเร่งตรวจสอบ`,
+        sla_due: slaDueAt
+          ? `เคส ${caseNo} ถึงกำหนด SLA ตามเวลาที่ตั้งไว้แล้ว (${slaDueAt})`
+          : `เคส ${caseNo} ถึงกำหนด SLA แล้ว`,
+        sla_overdue: slaDueAt
+          ? `เคส ${caseNo} เกินกำหนด SLA แล้ว (${slaDueAt}) กรุณาเร่งตรวจสอบ`
+          : `เคส ${caseNo} เกินกำหนด SLA แล้ว กรุณาเร่งตรวจสอบ`,
         case_created: `${actorName} เปิดเคสใหม่ ${caseNo} เข้าทีม`,
         escalation_outcome: `อัปเดตผลการส่งต่อเคส ${caseNo}`,
         note_added: `${actorName} บันทึก Internal Note ใหม่ในเคส ${caseNo}`,

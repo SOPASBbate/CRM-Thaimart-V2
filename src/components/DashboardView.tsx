@@ -15,13 +15,13 @@ import { resolveCaseLinkDisplay } from '../lib/caseLink.ts';
 import { copyTextToClipboard } from '../lib/clipboard.ts';
 import { formatActionErrorMessage } from '../lib/firestoreService.ts';
 import {
+  compareSlaDueAt,
   computeLiveSlaState,
   formatSlaCountdown,
-  formatThaiDate,
+  formatSlaDateTime,
   getSlaLabel,
   getStatusLabel,
   needsUserAck,
-  toLocalDateInput,
 } from '../lib/sla.ts';
 import { useAnimatedNumber } from '../lib/useAnimatedNumber.ts';
 import type { CaseItem, CaseStatus, DashboardSummary, UserPublic } from '../types.ts';
@@ -137,7 +137,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     totalCount > 0 && value > 0 ? `${Math.max(2, (value / totalCount) * 100)}%` : '0%';
 
   const urgentQueue = [...activeCases]
-    .sort((a, b) => toLocalDateInput(a.sla_due_at).localeCompare(toLocalDateInput(b.sla_due_at)))
+    .sort((a, b) => compareSlaDueAt(a.sla_due_at, b.sla_due_at))
     .slice(0, 8);
 
   return (
@@ -216,7 +216,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {animatedDueToday}
           </div>
           <div className="mt-2 text-xs text-slate-500">
-            เคสที่ครบกำหนดในวันนี้
+            เคสที่ถึงกำหนดวันและเวลาแล้ว
           </div>
         </button>
 
@@ -415,9 +415,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="xl:col-span-7 bg-white border border-slate-200 crm-surface-card rounded-xl overflow-hidden flex flex-col">
           <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
             <div>
-              <h2 className="text-sm font-semibold text-slate-900">คิวงานค้างเรียงตามวันครบกำหนด SLA</h2>
+              <h2 className="text-sm font-semibold text-slate-900">คิวงานค้างเรียงตามวันและเวลาครบกำหนด SLA</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                อัปเดตสถานะถึงกำหนดวันนี้และเกินกำหนดอัตโนมัติ
+                อัปเดตสถานะเมื่อถึงวันเวลาที่ตั้งไว้และเกินกำหนดอัตโนมัติ
               </p>
             </div>
             <button
@@ -536,7 +536,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         </span>
                         <span className="text-slate-300" aria-hidden="true">·</span>
                         <span className="text-slate-500 tabular-nums">
-                          กำหนด {formatThaiDate(item.sla_due_at)}
+                          กำหนด {formatSlaDateTime(item.sla_due_at)}
                         </span>
                         <span className="text-slate-300" aria-hidden="true">·</span>
                         <span className="text-slate-600">{getStatusLabel(item.status)}</span>

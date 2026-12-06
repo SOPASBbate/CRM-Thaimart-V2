@@ -69,11 +69,18 @@ import {
   type MentionCandidate,
 } from '../lib/mentions.ts';
 import {
+  combineSlaDateAndTime,
   computeClosedCaseRetention,
+  computeDefaultSlaDateTime,
   computeLiveSlaState,
-  formatThaiDate,
+  formatSlaDateTime,
   formatThaiDateTime,
+  getSlaDueTimestampMs,
+  hasExplicitSlaTime,
+  normalizeSlaDateTimeInput,
+  splitSlaDateAndTime,
   toLocalDateInput,
+  toLocalTimeInput,
 } from '../lib/sla.ts';
 import type {
   AckHistoryEntry,
@@ -144,15 +151,38 @@ interface UnifiedHistoryItem {
 function formatActivityChangeValue(field: string, value: string): string {
   if (!value) return '';
   if (field === 'sla_due_at' && /^\d{4}-\d{2}-\d{2}/.test(value)) {
-    return formatThaiDate(value);
+    return formatSlaDateTime(value);
   }
   return value;
 }
 
-function getDefaultSlaDate(daysAhead = 0): string {
-  const d = new Date();
-  d.setDate(d.getDate() + daysAhead);
-  return toLocalDateInput(d);
+function getDefaultSlaDateTime(daysAhead = 0): string {
+  return computeDefaultSlaDateTime(daysAhead, Date.now());
+}
+
+function shiftSlaDayKeepingTime(currentValue: string, daysAhead: number): string {
+  const existingTime = hasExplicitSlaTime(currentValue) ? toLocalTimeInput(currentValue) : '';
+  if (daysAhead === 0) {
+    if (existingTime) {
+      const todayCandidate = combineSlaDateAndTime(toLocalDateInput(Date.now()), existingTime);
+      const parsedMs = getSlaDueTimestampMs(todayCandidate);
+      if (Number.isFinite(parsedMs) && parsedMs > Date.now()) {
+        return todayCandidate;
+      }
+    }
+    return computeDefaultSlaDateTime(0, Date.now());
+  }
+  const target = new Date();
+  target.setDate(target.getDate() + daysAhead);
+  const datePart = toLocalDateInput(target);
+  return combineSlaDateAndTime(datePart, existingTime || '18:00');
+}
+
+function shiftSlaMinutesFromNow(minutesAhead: number): string {
+  const target = new Date(Date.now() + minutesAhead * 60_000);
+  const datePart = toLocalDateInput(target);
+  const timePart = toLocalTimeInput(target);
+  return combineSlaDateAndTime(datePart, timePart);
 }
 
 function getShortRoleLabel(role: RoleLevel): string {
@@ -364,9 +394,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       setDetails(editingCase.details);
       setCaseAttachments(editingCase.attachments ?? []);
       setStatus(editingCase.status);
-      const localDue = toLocalDateInput(editingCase.sla_due_at);
+      const localDue = normalizeSlaDateTimeInput(editingCase.sla_due_at);
       setSlaDueInput(localDue);
-      setNoteNewSla(localDue || getDefaultSlaDate(1));
+      setNoteNewSla(localDue || getDefaultSlaDateTime(1));
       setAssigneeId(editingCase.assignee_id);
       setTeamId(editingCase.team_id);
     } else {
@@ -376,8 +406,8 @@ export const CaseModal: React.FC<CaseModalProps> = ({
       setDetails('');
       setCaseAttachments([]);
       setStatus('todo');
-      setSlaDueInput(getDefaultSlaDate(0));
-      setNoteNewSla(getDefaultSlaDate(0));
+      setSlaDueInput(getDefaultSlaDateTime(0));
+      setNoteNewSla(getDefaultSlaDateTime(0));
       setAssigneeId(currentUser.uid);
       setTeamId(currentUser.team_id);
       setAckHistory([]);
@@ -409,10 +439,10 @@ export const CaseModal: React.FC<CaseModalProps> = ({
     return () => unsub();
   }, [open, editingCaseId]);
 
-  // Keep SLA date synced if updated in real time while modal is open (without clobbering on adjustSla toggle)
+  // Keep SLA date & time synced if updated in real time while modal is open (without clobbering on adjustSla toggle)
   useEffect(() => {
     if (!open || !activeCase) return;
-    const latestDue = toLocalDateInput(activeCase.sla_due_at);
+    const latestDue = normalizeSlaDateTimeInput(activeCase.sla_due_at);
     if (latestDue) {
       setSlaDueInput(latestDue);
       if (!adjustSlaRef.current) {
@@ -755,7 +785,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
           timestampIso: overdueStartIso,
           timestampMs: overdueStartMs,
           title: 'เคสเกินกำหนด SLA',
-          description: `ครบกำหนดวันที่ ${formatThaiDate(activeCase.sla_due_at)} — ระบบเปลี่ยนสถานะเป็นเกิน SLA`,
+          description: `ครบกำหนด ${formatSlaDateTime(activeCase.sla_due_at)} — ระบบเปลี่ยนสถานะเป็นเกิน SLA`,
           badgeTone: 'red',
           deletable: false,
         });
@@ -768,7 +798,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
         const creator = allActiveUsers.find((u) => u.uid === activeCase.created_by);
         const createdMs = new Date(activeCase.created_at).getTime() || 0;
         const createdDescParts = [
-          `รายละเอียดปัญหา: ${activeCase.issue_summary} · กำหนด SLA ${formatThaiDate(activeCase.sla_due_at)}`,
+          `รายละเอียดปัญหา: ${activeCase.issue_summary} · กำหนด SLA ${formatSlaDateTime(activeCase.sla_due_at)}`,
         ];
         if ((activeCase.attachments ?? []).length > 0) {
           createdDescParts.push(`ไฟล์แนบเริ่มต้น: ${summarizeAttachments(activeCase.attachments)}`);
@@ -846,7 +876,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
         }
         if (note.sla_changed && note.previous_sla_due_at && initialNewSla) {
           descParts.push(
-            `ปรับ SLA: ${formatThaiDate(note.previous_sla_due_at)} → ${formatThaiDate(initialNewSla)}`
+            `ปรับ SLA: ${formatSlaDateTime(note.previous_sla_due_at)} → ${formatSlaDateTime(initialNewSla)}`
           );
         }
         if (initialAttachmentsSummary) {
@@ -994,7 +1024,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
   if (!open) return null;
 
   const setQuickSlaDays = (daysAhead: number) => {
-    setSlaDueInput(getDefaultSlaDate(daysAhead));
+    setSlaDueInput((prev) => shiftSlaDayKeepingTime(prev, daysAhead));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -1005,9 +1035,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
 
     try {
       if (isNew) {
-        const normalizedDate = toLocalDateInput(slaDueInput);
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) {
-          setError('กรุณาระบุวันครบกำหนด SLA ให้ถูกต้อง');
+        const normalizedSla = normalizeSlaDateTimeInput(slaDueInput);
+        if (!normalizedSla || !hasExplicitSlaTime(normalizedSla)) {
+          setError('กรุณาระบุวันและเวลาครบกำหนด SLA ให้ครบถ้วน');
           setSubmitting(false);
           return;
         }
@@ -1019,7 +1049,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
             issue_summary: issueSummary,
             details,
             status,
-            sla_due_at: normalizedDate,
+            sla_due_at: normalizedSla,
           },
           existingCases
         );
@@ -1044,9 +1074,12 @@ export const CaseModal: React.FC<CaseModalProps> = ({
           setSubmitting(false);
           return;
         }
-        const normalizedDate = toLocalDateInput(slaDueInput);
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) {
-          setError('กรุณาระบุวันครบกำหนด SLA ให้ถูกต้อง');
+        const normalizedSla = normalizeSlaDateTimeInput(slaDueInput);
+        const allowLegacyDateOnly =
+          !hasExplicitSlaTime(activeCase.sla_due_at) &&
+          toLocalDateInput(activeCase.sla_due_at) === normalizedSla;
+        if (!normalizedSla || (!hasExplicitSlaTime(normalizedSla) && !allowLegacyDateOnly)) {
+          setError('กรุณาระบุวันและเวลาครบกำหนด SLA ให้ครบถ้วน');
           setSubmitting(false);
           return;
         }
@@ -1064,7 +1097,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
             details,
             attachments: caseAttachments,
             status,
-            sla_due_at: normalizedDate,
+            sla_due_at: normalizedSla,
             ...(selectedTeam ? { team_id: selectedTeam.id, team_name: selectedTeam.name } : {}),
             ...(selectedAssignee
               ? { assignee_id: selectedAssignee.uid, assignee_name: selectedAssignee.display_name }
@@ -1550,7 +1583,7 @@ export const CaseModal: React.FC<CaseModalProps> = ({
     setMentionActiveIdx(0);
     setEditingNoteId(note.id);
     setEditNoteContent(note.content);
-    setEditNoteSla(toLocalDateInput(note.new_sla_due_at));
+    setEditNoteSla(normalizeSlaDateTimeInput(note.new_sla_due_at));
     setEditAttachments(note.attachments ?? []);
   };
 
@@ -2292,52 +2325,125 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                       />
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div>
-                        <label htmlFor="sla-due" className="block text-sm font-medium text-slate-700 mb-1.5">
-                          SLA (วันครบกำหนด) <span className="text-red-600">*</span>
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                      <div className="md:col-span-7">
+                        <label htmlFor="sla-due-date" className="block text-sm font-medium text-slate-700 mb-1.5">
+                          SLA (วันและเวลาครบกำหนด) <span className="text-red-600">*</span>
                         </label>
-                        <input
-                          id="sla-due"
-                          type="date"
-                          required
-                          value={slaDueInput}
-                          onChange={(e) => setSlaDueInput(e.target.value)}
-                          className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
-                        />
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setQuickSlaDays(0)}
-                            className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-xs text-slate-600 whitespace-nowrap cursor-pointer"
-                          >
-                            วันนี้
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setQuickSlaDays(1)}
-                            className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-xs text-slate-600 whitespace-nowrap cursor-pointer"
-                          >
-                            พรุ่งนี้
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setQuickSlaDays(2)}
-                            className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-xs text-slate-600 whitespace-nowrap cursor-pointer"
-                          >
-                            +2 วัน
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setQuickSlaDays(3)}
-                            className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-xs text-slate-600 whitespace-nowrap cursor-pointer"
-                          >
-                            +3 วัน
-                          </button>
-                        </div>
+                        {(() => {
+                          const { date: slaDatePart } = splitSlaDateAndTime(slaDueInput, '');
+                          const slaTimePart = hasExplicitSlaTime(slaDueInput)
+                            ? toLocalTimeInput(slaDueInput)
+                            : '';
+                          const requireExplicitTime =
+                            isNew || !activeCase || hasExplicitSlaTime(activeCase.sla_due_at);
+                          return (
+                            <>
+                              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                                <input
+                                  id="sla-due-date"
+                                  type="date"
+                                  required
+                                  value={slaDatePart}
+                                  onChange={(e) => {
+                                    const nextDate = e.target.value;
+                                    setSlaDueInput(
+                                      nextDate
+                                        ? combineSlaDateAndTime(nextDate, slaTimePart || '18:00')
+                                        : ''
+                                    );
+                                  }}
+                                  className="sm:col-span-7 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                                />
+                                <input
+                                  id="sla-due-time"
+                                  aria-label="เวลาครบกำหนด SLA"
+                                  type="time"
+                                  required={requireExplicitTime}
+                                  value={slaTimePart}
+                                  onChange={(e) => {
+                                    const nextTime = e.target.value;
+                                    const baseDate = slaDatePart || toLocalDateInput(Date.now());
+                                    setSlaDueInput(combineSlaDateAndTime(baseDate, nextTime));
+                                  }}
+                                  className="sm:col-span-5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                                />
+                              </div>
+                              <div className="mt-2 flex flex-wrap gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setQuickSlaDays(0)}
+                                  className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-xs text-slate-600 whitespace-nowrap cursor-pointer"
+                                >
+                                  วันนี้
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setQuickSlaDays(1)}
+                                  className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-xs text-slate-600 whitespace-nowrap cursor-pointer"
+                                >
+                                  พรุ่งนี้
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setQuickSlaDays(2)}
+                                  className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-xs text-slate-600 whitespace-nowrap cursor-pointer"
+                                >
+                                  +2 วัน
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setQuickSlaDays(3)}
+                                  className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-xs text-slate-600 whitespace-nowrap cursor-pointer"
+                                >
+                                  +3 วัน
+                                </button>
+                                <span aria-hidden="true" className="text-slate-300 self-center">|</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setSlaDueInput(shiftSlaMinutesFromNow(30))}
+                                  className="rounded border border-blue-200 bg-blue-50/70 hover:bg-blue-100 px-2 py-1 text-xs text-blue-700 whitespace-nowrap cursor-pointer"
+                                >
+                                  +30 นาที
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSlaDueInput(shiftSlaMinutesFromNow(60))}
+                                  className="rounded border border-blue-200 bg-blue-50/70 hover:bg-blue-100 px-2 py-1 text-xs text-blue-700 whitespace-nowrap cursor-pointer"
+                                >
+                                  +1 ชม.
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSlaDueInput(shiftSlaMinutesFromNow(120))}
+                                  className="rounded border border-blue-200 bg-blue-50/70 hover:bg-blue-100 px-2 py-1 text-xs text-blue-700 whitespace-nowrap cursor-pointer"
+                                >
+                                  +2 ชม.
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSlaDueInput(
+                                      combineSlaDateAndTime(
+                                        slaDatePart || toLocalDateInput(Date.now()),
+                                        '18:00'
+                                      )
+                                    )
+                                  }
+                                  className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2 py-1 text-xs text-slate-600 whitespace-nowrap cursor-pointer"
+                                >
+                                  18:00 น.
+                                </button>
+                              </div>
+                              <p className="mt-1.5 text-[11px] text-slate-500">
+                                ระบบจะส่งแจ้งเตือนในแอปและ Lark เมื่อถึงวันและเวลาที่ตั้งไว้
+                              </p>
+                            </>
+                          );
+                        })()}
                       </div>
 
-                      <div>
+                      <div className="md:col-span-5">
                         <label htmlFor="case-status" className="block text-sm font-medium text-slate-700 mb-1.5">
                           สถานะงาน
                         </label>
@@ -2539,9 +2645,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                         )}
                       </div>
                       <div>
-                        <div className="text-xs text-slate-500">SLA (วันครบกำหนดปัจจุบัน)</div>
+                        <div className="text-xs text-slate-500">SLA (วันและเวลาครบกำหนดปัจจุบัน)</div>
                         <div className="mt-0.5 font-mono font-semibold text-blue-700">
-                          {formatThaiDate(activeCase.sla_due_at)}
+                          {formatSlaDateTime(activeCase.sla_due_at)}
                         </div>
                       </div>
                     </div>
@@ -3308,62 +3414,137 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                             const checked = e.target.checked;
                             setAdjustSla(checked);
                             if (checked) {
-                              setNoteNewSla(toLocalDateInput(activeCase.sla_due_at) || getDefaultSlaDate(0));
+                              setNoteNewSla(
+                                normalizeSlaDateTimeInput(activeCase.sla_due_at, '18:00') ||
+                                  getDefaultSlaDateTime(0)
+                              );
                             }
                           }}
                           className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
                         />
-                        <span>ปรับวันครบกำหนด SLA ด้วย (โดยไม่แก้ไขรายละเอียดเคสเดิม)</span>
+                        <span>ปรับวันและเวลาครบกำหนด SLA ด้วย (โดยไม่แก้ไขรายละเอียดเคสเดิม)</span>
                       </label>
 
                       {adjustSla && (
-                        <div className="rounded-lg border border-blue-200 bg-white p-3 space-y-2">
+                        <div className="rounded-lg border border-blue-200 bg-white p-3 space-y-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span className="text-slate-600">
-                              วันครบกำหนดเดิม:{' '}
+                              กำหนด SLA เดิม:{' '}
                               <strong className="font-mono text-slate-900">
-                                {formatThaiDate(activeCase.sla_due_at)}
+                                {formatSlaDateTime(activeCase.sla_due_at)}
                               </strong>
                             </span>
-                            <span className="text-blue-700 font-medium">เลือกวันครบกำหนด SLA ใหม่</span>
+                            <span className="text-blue-700 font-medium">เลือกวันและเวลาครบกำหนด SLA ใหม่</span>
                           </div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <input
-                              type="date"
-                              required={adjustSla}
-                              value={noteNewSla}
-                              onChange={(e) => setNoteNewSla(e.target.value)}
-                              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setNoteNewSla(getDefaultSlaDate(0))}
-                              className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1.5 text-xs text-slate-600 cursor-pointer"
-                            >
-                              วันนี้
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setNoteNewSla(getDefaultSlaDate(1))}
-                              className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1.5 text-xs text-slate-600 cursor-pointer"
-                            >
-                              พรุ่งนี้
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setNoteNewSla(getDefaultSlaDate(2))}
-                              className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1.5 text-xs text-slate-600 cursor-pointer"
-                            >
-                              +2 วัน
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setNoteNewSla(getDefaultSlaDate(3))}
-                              className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1.5 text-xs text-slate-600 cursor-pointer"
-                            >
-                              +3 วัน
-                            </button>
-                          </div>
+                          {(() => {
+                            const { date: noteDatePart } = splitSlaDateAndTime(noteNewSla, '18:00');
+                            const noteTimePart = hasExplicitSlaTime(noteNewSla)
+                              ? toLocalTimeInput(noteNewSla)
+                              : '18:00';
+                            return (
+                              <div className="space-y-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <input
+                                    type="date"
+                                    required={adjustSla}
+                                    value={noteDatePart}
+                                    onChange={(e) => {
+                                      const nextDate = e.target.value;
+                                      setNoteNewSla(
+                                        nextDate ? combineSlaDateAndTime(nextDate, noteTimePart) : ''
+                                      );
+                                    }}
+                                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                                  />
+                                  <input
+                                    aria-label="เวลาครบกำหนด SLA ใหม่"
+                                    type="time"
+                                    required={adjustSla}
+                                    value={noteTimePart}
+                                    onChange={(e) => {
+                                      const baseDate = noteDatePart || toLocalDateInput(Date.now());
+                                      setNoteNewSla(combineSlaDateAndTime(baseDate, e.target.value));
+                                    }}
+                                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none"
+                                  />
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setNoteNewSla((prev) => shiftSlaDayKeepingTime(prev, 0))
+                                    }
+                                    className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-xs text-slate-600 cursor-pointer"
+                                  >
+                                    วันนี้
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setNoteNewSla((prev) => shiftSlaDayKeepingTime(prev, 1))
+                                    }
+                                    className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-xs text-slate-600 cursor-pointer"
+                                  >
+                                    พรุ่งนี้
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setNoteNewSla((prev) => shiftSlaDayKeepingTime(prev, 2))
+                                    }
+                                    className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-xs text-slate-600 cursor-pointer"
+                                  >
+                                    +2 วัน
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setNoteNewSla((prev) => shiftSlaDayKeepingTime(prev, 3))
+                                    }
+                                    className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-xs text-slate-600 cursor-pointer"
+                                  >
+                                    +3 วัน
+                                  </button>
+                                  <span aria-hidden="true" className="text-slate-300">|</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setNoteNewSla(shiftSlaMinutesFromNow(30))}
+                                    className="rounded border border-blue-200 bg-blue-50/70 hover:bg-blue-100 px-2.5 py-1 text-xs text-blue-700 cursor-pointer"
+                                  >
+                                    +30 นาที
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setNoteNewSla(shiftSlaMinutesFromNow(60))}
+                                    className="rounded border border-blue-200 bg-blue-50/70 hover:bg-blue-100 px-2.5 py-1 text-xs text-blue-700 cursor-pointer"
+                                  >
+                                    +1 ชม.
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setNoteNewSla(shiftSlaMinutesFromNow(120))}
+                                    className="rounded border border-blue-200 bg-blue-50/70 hover:bg-blue-100 px-2.5 py-1 text-xs text-blue-700 cursor-pointer"
+                                  >
+                                    +2 ชม.
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setNoteNewSla(
+                                        combineSlaDateAndTime(
+                                          noteDatePart || toLocalDateInput(Date.now()),
+                                          '18:00'
+                                        )
+                                      )
+                                    }
+                                    className="rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-xs text-slate-600 cursor-pointer"
+                                  >
+                                    18:00 น.
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>
@@ -3480,8 +3661,8 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                                 <Calendar className="w-3.5 h-3.5 shrink-0" />
                                 <span>
                                   ปรับ SLA:{' '}
-                                  <strong className="font-mono">{formatThaiDate(note.previous_sla_due_at)}</strong>{' '}
-                                  → <strong className="font-mono">{formatThaiDate(note.new_sla_due_at)}</strong>
+                                  <strong className="font-mono">{formatSlaDateTime(note.previous_sla_due_at)}</strong>{' '}
+                                  → <strong className="font-mono">{formatSlaDateTime(note.new_sla_due_at)}</strong>
                                 </span>
                               </div>
                             )}
@@ -3663,17 +3844,40 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                                   )}
                                 </div>
 
-                                {note.sla_changed && (
-                                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                                    <span className="text-slate-600">แก้ไขวันครบกำหนด SLA:</span>
-                                    <input
-                                      type="date"
-                                      value={editNoteSla}
-                                      onChange={(e) => setEditNoteSla(e.target.value)}
-                                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
-                                    />
-                                  </div>
-                                )}
+                                {note.sla_changed && (() => {
+                                  const { date: editDatePart } = splitSlaDateAndTime(editNoteSla, '');
+                                  const editTimePart = hasExplicitSlaTime(editNoteSla)
+                                    ? toLocalTimeInput(editNoteSla)
+                                    : '';
+                                  return (
+                                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                                      <span className="text-slate-600">แก้ไขวันและเวลาครบกำหนด SLA:</span>
+                                      <input
+                                        type="date"
+                                        value={editDatePart}
+                                        onChange={(e) => {
+                                          const nextDate = e.target.value;
+                                          setEditNoteSla(
+                                            nextDate
+                                              ? combineSlaDateAndTime(nextDate, editTimePart || '18:00')
+                                              : ''
+                                          );
+                                        }}
+                                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                                      />
+                                      <input
+                                        aria-label="แก้ไขเวลาครบกำหนด SLA"
+                                        type="time"
+                                        value={editTimePart}
+                                        onChange={(e) => {
+                                          const baseDate = editDatePart || toLocalDateInput(Date.now());
+                                          setEditNoteSla(combineSlaDateAndTime(baseDate, e.target.value));
+                                        }}
+                                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
+                                      />
+                                    </div>
+                                  );
+                                })()}
                                 <div className="flex items-center justify-end gap-2">
                                   <button
                                     type="button"
@@ -4055,9 +4259,9 @@ export const CaseModal: React.FC<CaseModalProps> = ({
                             {item.diffOldSla !== undefined && item.diffNewSla !== undefined && (
                               <div className="text-blue-800">
                                 <span className="font-medium">แก้ SLA จาก:</span>{' '}
-                                <span className="font-mono">{formatThaiDate(item.diffOldSla)}</span>{' '}
+                                <span className="font-mono">{formatSlaDateTime(item.diffOldSla)}</span>{' '}
                                 <span>→</span>{' '}
-                                <span className="font-mono">{formatThaiDate(item.diffNewSla)}</span>
+                                <span className="font-mono">{formatSlaDateTime(item.diffNewSla)}</span>
                               </div>
                             )}
                             {item.diffOldAttachments !== undefined &&

@@ -619,19 +619,69 @@ try {
     simulateLarkBodyError = false;
   }
 
-  // Clear secret removes signing_secret cleanly
+  // Clear secret removes signing_secret cleanly and enables SLA alert events for Lark SLA test
   const clearSecretRes = await originalFetch(`${baseUrl}/api/admin/webhooks/chat_2`, {
     method: 'PUT',
     headers: { Authorization: 'Bearer token-admin', 'Content-Type': 'application/json' },
     body: JSON.stringify({
       clear_secret: true,
       enabled: true,
-      events: ['case_status_changed'],
+      events: ['sla_due', 'sla_overdue', 'case_status_changed'],
     }),
   });
   assert.equal(clearSecretRes.status, 200);
   const clearedJson = (await clearSecretRes.json()) as { webhook: { has_secret: boolean } };
   assert.equal(clearedJson.webhook.has_secret, false);
+
+  // Dispatch timed SLA due & SLA overdue alerts to Lark webhook
+  const beforeSlaLarkCount = webhookReceived.length;
+  const timedSlaLabel = '06 ธ.ค. 69 · 14:30 น.';
+  const slaDueDispatch = await originalFetch(`${baseUrl}/api/webhooks/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-agent-2', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      eventType: 'sla_due',
+      teamIds: ['chat_2'],
+      caseId: 'case_lark_1',
+      caseNo: 'CASE-LARK-001',
+      caseUrl: 'https://crm.example.com/cases/CASE-LARK-001',
+      issueSummary: 'ร้านค้าติดต่อเรื่องออเดอร์ตกหล่น',
+      slaDueAt: timedSlaLabel,
+      actorName: 'CRM 2',
+      dedupKey: 'sla:case_lark_1:2026-12-06T14:30:2026-12-06:due_today',
+    }),
+  });
+  assert.equal(slaDueDispatch.status, 200);
+  assert.deepEqual(await slaDueDispatch.json(), { ok: true, sent: 1 });
+  assert.equal(webhookReceived.length, beforeSlaLarkCount + 1);
+  const slaDueCard = webhookReceived[webhookReceived.length - 1].body.card as {
+    header?: { template?: string; title?: { content?: string } };
+    elements?: Array<{ tag?: string; text?: { content?: string }; fields?: Array<{ text?: { content?: string } }> }>;
+  };
+  assert.equal(slaDueCard.header?.template, 'orange');
+  assert.match(String(slaDueCard.header?.title?.content ?? ''), /เคสถึงกำหนด SLA/);
+  assert.ok(JSON.stringify(slaDueCard).includes(timedSlaLabel));
+
+  const slaOverdueDispatch = await originalFetch(`${baseUrl}/api/webhooks/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-agent-2', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      eventType: 'sla_overdue',
+      teamIds: ['chat_2'],
+      caseId: 'case_lark_1',
+      caseNo: 'CASE-LARK-001',
+      caseUrl: 'https://crm.example.com/cases/CASE-LARK-001',
+      issueSummary: 'ร้านค้าติดต่อเรื่องออเดอร์ตกหล่น',
+      slaDueAt: timedSlaLabel,
+      actorName: 'CRM 2',
+      dedupKey: 'sla:case_lark_1:2026-12-06T14:30:2026-12-07:overdue',
+    }),
+  });
+  assert.equal(slaOverdueDispatch.status, 200);
+  assert.deepEqual(await slaOverdueDispatch.json(), { ok: true, sent: 1 });
+  const slaOverdueCard = webhookReceived[webhookReceived.length - 1].body.card as typeof slaDueCard;
+  assert.equal(slaOverdueCard.header?.template, 'red');
+  assert.ok(JSON.stringify(slaOverdueCard).includes(timedSlaLabel));
 
   // 8. FAQ AI endpoint validates inputs and returns explicit 500 JSON (never 502/503/504 intercepted by proxy) when GEMINI_API_KEY is unset
   const origKey = process.env.GEMINI_API_KEY;
