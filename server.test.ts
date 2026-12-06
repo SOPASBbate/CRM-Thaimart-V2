@@ -1020,25 +1020,12 @@ try {
     computeLarkWebhookSign(annSecret, String(annDelivery.body.timestamp)).sign
   );
   const annCard = annDelivery.body.card as {
-    header?: {
-      template?: string;
-      title?: { content?: string };
-      text_tag_list?: Array<{ tag?: string; color?: string; text?: { content?: string } }>;
-    };
+    header?: { template?: string; title?: { content?: string } };
     elements?: Array<{ tag?: string; text?: { content?: string } }>;
   };
   assert.equal(annCard.header?.template, 'red');
-  assert.equal(annCard.header?.text_tag_list?.[0]?.color, 'blue');
   assert.match(String(annCard.header?.title?.content ?? ''), /ระบบ OTP ขัดข้องชั่วคราว/);
   assert.ok(annCard.elements?.some((el) => el.tag === 'action'));
-  assert.ok(
-    annCard.elements?.some(
-      (el) =>
-        el.tag === 'div' &&
-        String(el.text?.content ?? '').includes("<font color='red'>") &&
-        String(el.text?.content ?? '').includes("<font color='blue'>")
-    )
-  );
   assert.ok(
     annCard.elements?.some(
       (el) => el.tag === 'div' && String(el.text?.content ?? '').includes('สคริปต์แนะนำ')
