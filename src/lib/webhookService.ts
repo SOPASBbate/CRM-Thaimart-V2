@@ -246,33 +246,50 @@ export async function deliverWebhookFromBrowser(
   try {
     if (platform === 'lark') {
       // Lark Custom Bot v2 accepts text/plain JSON without CORS preflight in no-cors mode
-      const resp = await fetch(validatedUrl, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: {
-          'Content-Type': 'text/plain;charset=UTF-8',
-        },
-        body: jsonBody,
-        redirect: 'error',
-        signal: controller.signal,
-      });
-      if (resp.type === 'opaque') {
-        return { mode: 'no-cors' };
+      try {
+        const resp = await fetch(validatedUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: {
+            'Content-Type': 'text/plain;charset=UTF-8',
+          },
+          body: jsonBody,
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        if (resp.type === 'opaque') {
+          return { mode: 'no-cors' };
+        }
+        const respText = await resp.text().catch(() => '');
+        if (!resp.ok) {
+          const bodyErr = extractWebhookBodyError(respText, platform);
+          throw new Error(
+            bodyErr
+              ? `HTTP ${resp.status} — ${bodyErr}`
+              : `HTTP ${resp.status}${respText ? `: ${respText.slice(0, 140)}` : ''}`
+          );
+        }
+        const apiErr = extractWebhookBodyError(respText, platform);
+        if (apiErr) {
+          throw new Error(apiErr);
+        }
+        return { mode: 'cors' };
+      } catch (larkErr) {
+        if (
+          larkErr instanceof TypeError &&
+          typeof navigator !== 'undefined' &&
+          typeof navigator.sendBeacon === 'function'
+        ) {
+          const queued = navigator.sendBeacon(
+            validatedUrl,
+            new Blob([jsonBody], { type: 'text/plain;charset=UTF-8' })
+          );
+          if (queued) {
+            return { mode: 'no-cors' };
+          }
+        }
+        throw larkErr;
       }
-      const respText = await resp.text().catch(() => '');
-      if (!resp.ok) {
-        const bodyErr = extractWebhookBodyError(respText, platform);
-        throw new Error(
-          bodyErr
-            ? `HTTP ${resp.status} — ${bodyErr}`
-            : `HTTP ${resp.status}${respText ? `: ${respText.slice(0, 140)}` : ''}`
-        );
-      }
-      const apiErr = extractWebhookBodyError(respText, platform);
-      if (apiErr) {
-        throw new Error(apiErr);
-      }
-      return { mode: 'cors' };
     }
 
     if (platform === 'slack') {
@@ -368,7 +385,7 @@ export async function deliverWebhookFromBrowser(
           'Content-Type': 'text/plain;charset=UTF-8',
         },
         body: jsonBody,
-        redirect: 'error',
+        redirect: 'follow',
         signal: controller.signal,
       });
       if (fallbackResp.type === 'opaque') {
@@ -388,13 +405,68 @@ export async function deliverWebhookFromBrowser(
     }
     if (err instanceof TypeError) {
       throw new Error(
-        'ไม่สามารถส่งคำขอไปยังปลายทาง Webhook จากเบราว์เซอร์ได้ (กรุณาตรวจสอบ URL หรือเครือข่าย)'
+        `ไม่สามารถส่งคำขอไปยังปลายทาง Webhook จากเบราว์เซอร์ได้ (${err.message || 'เครือข่ายหรือเบราว์เซอร์บล็อกคำขอ'})`
       );
     }
     throw err;
   } finally {
     globalThis.clearTimeout(timeoutId);
   }
+}
+
+async function deliverViaRelayOrBrowser(params: {
+  kind: 'team' | 'announcement';
+  teamId: string;
+  isTest?: boolean;
+  webhookUrl: string;
+  bodyPayload: Record<string, unknown>;
+  platform?: WebhookPlatform;
+}): Promise<{ mode: 'relay' | 'cors' | 'no-cors' }> {
+  const user = auth.currentUser;
+  if (user) {
+    try {
+      const idToken = await user.getIdToken();
+      const resp = await fetch('/api/webhook-relay', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          kind: params.kind,
+          teamId: params.teamId,
+          isTest: Boolean(params.isTest),
+          bodyPayload: params.bodyPayload,
+        }),
+      });
+      if (resp.type !== 'opaqueredirect' && !(resp.status >= 300 && resp.status < 400)) {
+        const contentType = resp.headers.get('content-type') || '';
+        const text = await resp.text().catch(() => '');
+        if (!isMissingBackendEndpointResponse(resp.status, contentType, text)) {
+          let parsed: { ok?: boolean; error?: string } = {};
+          try {
+            parsed = JSON.parse(text || '{}') as { ok?: boolean; error?: string };
+          } catch {
+            throw new Error(`ไม่สามารถส่ง Webhook ผ่านเซิร์ฟเวอร์ได้ (HTTP ${resp.status})`);
+          }
+          if (!resp.ok || !parsed.ok) {
+            throw new Error(
+              parsed.error || `ไม่สามารถส่ง Webhook ผ่านเซิร์ฟเวอร์ได้ (HTTP ${resp.status})`
+            );
+          }
+          return { mode: 'relay' };
+        }
+      }
+    } catch (err) {
+      if (!(err instanceof TypeError)) {
+        throw err;
+      }
+      // Fallback to direct browser fetch when /api/webhook-relay is unreachable
+    }
+  }
+
+  return deliverWebhookFromBrowser(params.webhookUrl, params.bodyPayload, params.platform);
 }
 
 async function getAuthHeaders(includeJson = false): Promise<Record<string, string>> {
@@ -744,7 +816,13 @@ async function testTeamWebhookDirectlyFromFirestore(
       },
       null
     );
-    await deliverWebhookFromBrowser(validUrl, bodyPayload);
+    await deliverViaRelayOrBrowser({
+      kind: 'team',
+      teamId: cleanTeamId,
+      isTest: true,
+      webhookUrl: validUrl,
+      bodyPayload,
+    });
   } catch (err) {
     deliveryError =
       err instanceof Error ? err.message.slice(0, 300) : 'ไม่สามารถส่งข้อความทดสอบได้';
@@ -880,7 +958,13 @@ async function dispatchTeamWebhookDirectlyFromFirestore(payload: {
           },
           null
         );
-        await deliverWebhookFromBrowser(validUrl, bodyPayload);
+        await deliverViaRelayOrBrowser({
+          kind: 'team',
+          teamId,
+          isTest: false,
+          webhookUrl: validUrl,
+          bodyPayload,
+        });
         sentCount += 1;
       } catch {
         if (scopedDedup) {
@@ -1087,7 +1171,13 @@ async function testAnnouncementWebhookDirectlyFromFirestore(): Promise<{
       },
       null
     );
-    await deliverWebhookFromBrowser(validUrl, bodyPayload);
+    await deliverViaRelayOrBrowser({
+      kind: 'announcement',
+      teamId: 'default',
+      isTest: true,
+      webhookUrl: validUrl,
+      bodyPayload,
+    });
   } catch (err) {
     deliveryError =
       err instanceof Error ? err.message.slice(0, 300) : 'ไม่สามารถส่งข้อความทดสอบได้';
@@ -1210,7 +1300,13 @@ async function dispatchAnnouncementWebhookDirectlyFromFirestore(payload: {
       },
       null
     );
-    await deliverWebhookFromBrowser(validUrl, bodyPayload);
+    await deliverViaRelayOrBrowser({
+      kind: 'announcement',
+      teamId: 'default',
+      isTest: false,
+      webhookUrl: validUrl,
+      bodyPayload,
+    });
   } catch (err) {
     deliveryError =
       err instanceof Error ? err.message.slice(0, 300) : 'ไม่สามารถส่งประกาศไปยังกลุ่ม Lark ได้';

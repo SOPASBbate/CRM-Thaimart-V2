@@ -8,7 +8,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import relayHandler from './api/webhook-relay.ts';
 import {
   buildLarkInteractiveCardObject,
   computeLarkWebhookSign,
@@ -159,6 +161,46 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   }
   if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/admins/uid_tl')) {
     return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
+  }
+
+  if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/team_webhooks/line_oa')) {
+    return new Response(
+      JSON.stringify({
+        fields: {
+          webhook_url: {
+            stringValue: 'https://open.larksuite.com/open-apis/bot/v2/hook/relay-team-hook-1234',
+          },
+          enabled: { booleanValue: true },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+
+  if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/team_webhooks/ssrf_team')) {
+    return new Response(
+      JSON.stringify({
+        fields: {
+          webhook_url: { stringValue: 'https://127.0.0.1/internal-hook' },
+          enabled: { booleanValue: true },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+
+  if (url.includes('firestore.googleapis.com/v1/') && url.includes('/documents/announcement_webhook/default')) {
+    return new Response(
+      JSON.stringify({
+        fields: {
+          webhook_url: {
+            stringValue: 'https://open.larksuite.com/open-apis/bot/v2/hook/relay-ann-hook-5678',
+          },
+          enabled: { booleanValue: true },
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
   }
 
   if (url.startsWith('https://discord.com/api/webhooks/')) {
@@ -1214,8 +1256,96 @@ try {
   const annAfterDelJson = (await annAfterDelGet.json()) as { webhook: { has_webhook: boolean } };
   assert.equal(annAfterDelJson.webhook.has_webhook, false);
 
+  // 11. Vercel Serverless Relay (/api/webhook-relay.ts) auth, RBAC, SSRF, Lark error surfacing, and delivery
+  const relayServer = http.createServer((req, res) => {
+    void relayHandler(req, res);
+  });
+  await new Promise<void>((resolve) => relayServer.listen(0, '127.0.0.1', resolve));
+  const relayAddr = relayServer.address() as AddressInfo;
+  const relayUrl = `http://127.0.0.1:${relayAddr.port}/api/webhook-relay`;
+  try {
+    const relayUnauth = await originalFetch(relayUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'team', teamId: 'line_oa', bodyPayload: { text: 'hi' } }),
+    });
+    assert.equal(relayUnauth.status, 401);
+
+    const relayAgentAnnDenied = await originalFetch(relayUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-agent', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'announcement', teamId: 'default', bodyPayload: { text: 'hi' } }),
+    });
+    assert.equal(relayAgentAnnDenied.status, 403);
+
+    const relayAgentTestDenied = await originalFetch(relayUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-agent', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'team', teamId: 'line_oa', isTest: true, bodyPayload: { text: 'hi' } }),
+    });
+    assert.equal(relayAgentTestDenied.status, 403);
+
+    const relaySsrf = await originalFetch(relayUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'team', teamId: 'ssrf_team', isTest: true, bodyPayload: { text: 'hi' } }),
+    });
+    assert.equal(relaySsrf.status, 502);
+
+    const beforeRelayCount = webhookReceived.length;
+    const relayOk = await originalFetch(relayUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'team',
+        teamId: 'line_oa',
+        isTest: true,
+        bodyPayload: { msg_type: 'interactive', card: { header: { title: { content: 'test' } } } },
+      }),
+    });
+    assert.equal(relayOk.status, 200);
+    const relayOkJson = (await relayOk.json()) as { ok: boolean; mode?: string };
+    assert.equal(relayOkJson.ok, true);
+    assert.equal(relayOkJson.mode, 'relay');
+    assert.equal(webhookReceived.length, beforeRelayCount + 1);
+    assert.match(webhookReceived[webhookReceived.length - 1].url, /relay-team-hook-1234/);
+
+    // Agent can dispatch live team notification via relay
+    const relayAgentLive = await originalFetch(relayUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-agent', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'team',
+        teamId: 'line_oa',
+        isTest: false,
+        bodyPayload: { msg_type: 'interactive' },
+      }),
+    });
+    assert.equal(relayAgentLive.status, 200);
+
+    // TL can dispatch announcement via relay and Lark error code surfaces cleanly
+    simulateLarkBodyError = true;
+    const relayLarkErr = await originalFetch(relayUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-tl', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'announcement',
+        teamId: 'default',
+        isTest: false,
+        bodyPayload: { msg_type: 'interactive' },
+      }),
+    });
+    simulateLarkBodyError = false;
+    assert.equal(relayLarkErr.status, 502);
+    const relayLarkErrJson = (await relayLarkErr.json()) as { ok: boolean; error?: string };
+    assert.equal(relayLarkErrJson.ok, false);
+    assert.match(String(relayLarkErrJson.error ?? ''), /19024/);
+  } finally {
+    await new Promise<void>((resolve) => relayServer.close(() => resolve()));
+  }
+
   console.log(
-    'Verified all server.ts API, RBAC, SSRF, attachment, webhook dedup, announcement webhook, and FAQ AI tests.'
+    'Verified all server.ts API, RBAC, SSRF, attachment, webhook dedup, announcement webhook, Vercel relay, and FAQ AI tests.'
   );
 } finally {
   globalThis.fetch = originalFetch;
