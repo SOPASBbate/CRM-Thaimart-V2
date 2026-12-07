@@ -376,7 +376,13 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         });
       }
       if (res.ok) {
-        setSuccessMsg(`ส่งข้อความทดสอบเข้าห้องแชทของทีม "${team.name}" สำเร็จแล้ว`);
+        const isStaticLark =
+          isWebhookStaticFallbackMode() && res.webhook?.platform === 'lark';
+        setSuccessMsg(
+          isStaticLark
+            ? `ส่งข้อความทดสอบเข้าห้องแชทของทีม "${team.name}" แล้ว (โหมด Static ส่งตรงจากเบราว์เซอร์ — กรุณาตรวจสอบข้อความในกลุ่ม Lark หากไม่ขึ้นให้เช็ก Custom Keywords เช่น "เคส")`
+            : `ส่งข้อความทดสอบเข้าห้องแชทของทีม "${team.name}" สำเร็จแล้ว`
+        );
       } else {
         setError(res.error || `ทดสอบส่ง Webhook ของทีม "${team.name}" ไม่สำเร็จ`);
       }
@@ -467,7 +473,13 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       setWebhookStaticFallback(isWebhookStaticFallbackMode());
       if (res.webhook) setAnnWebhook(res.webhook);
       if (res.ok) {
-        setSuccessMsg('ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมสำเร็จแล้ว');
+        const isStaticLark =
+          isWebhookStaticFallbackMode() && res.webhook?.platform === 'lark';
+        setSuccessMsg(
+          isStaticLark
+            ? 'ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมแล้ว (โหมด Static ส่งตรงจากเบราว์เซอร์ — กรุณาตรวจสอบข้อความในกลุ่ม Lark หากไม่ขึ้นให้เช็ก Custom Keywords เช่น "ประกาศ")'
+            : 'ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมสำเร็จแล้ว'
+        );
       } else {
         setError(res.error || 'ทดสอบส่งเข้ากลุ่มประกาศทีมไม่สำเร็จ');
       }
@@ -1025,8 +1037,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               รองรับ <span className="font-semibold text-slate-800">Lark / Feishu Custom Bot</span> (แสดงผลเป็น Interactive Card พร้อมสีแยกตามเหตุการณ์และรองรับ Signing Secret) รวมถึง Discord, Slack, Google Chat หรือ Custom HTTPS Webhook โดยเก็บ URL และ Secret ไว้บนเซิร์ฟเวอร์อย่างปลอดภัย
             </p>
             {webhookStaticFallback && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 leading-relaxed">
-                ขณะนี้เว็บทำงานในโหมดฐานข้อมูลคลาวด์ (Static Fallback): สามารถเพิ่ม/แก้ไข/ลบ URL และตั้งค่าเหตุการณ์ได้ตามปกติโดยจัดเก็บบน Firestore (ไม่มี Error 404) แต่การยิงข้อความจริงเข้า Lark, Discord, Slack และการใช้ Signing Secret จำเป็นต้องเปิดใช้งานผ่านเซิร์ฟเวอร์ Node.js (`server.ts`)
+              <div className="rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs text-blue-900 leading-relaxed">
+                ขณะนี้เว็บทำงานในโหมดฐานข้อมูลคลาวด์ + ส่งตรงจากเบราว์เซอร์ (Static Direct): สามารถบันทึก URL ตั้งค่า ทดสอบส่ง และยิงแจ้งเตือนเข้า Lark, Discord, Slack และ Google Chat ได้ทันที (สำหรับบอท Lark ในโหมด Static แนะนำใช้ <span className="font-semibold">Custom Keywords</span> เช่น คำว่า &quot;เคส&quot; หรือ &quot;ประกาศ&quot; แทน Signing Secret)
               </div>
             )}
           </div>
@@ -1212,14 +1224,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         <input
                           type={annWhShowSecret ? 'text' : 'password'}
                           value={annWhSecretInput}
-                          disabled={annWhClearSecret}
+                          disabled={annWhClearSecret || webhookStaticFallback}
                           onChange={(e) => setAnnWhSecretInput(e.target.value)}
                           placeholder={
-                            annWebhook?.has_secret
-                              ? 'บันทึก Secret ไว้แล้ว — เว้นว่างเพื่อใช้ค่าเดิม หรือกรอกใหม่เพื่อเปลี่ยน'
-                              : 'คัดลอก Secret จาก Lark Group Bot → Security Settings → Signature Verification'
+                            webhookStaticFallback
+                              ? 'โหมด Static ไม่รองรับ Signing Secret — กรุณาใช้ Custom Keywords (เช่น "ประกาศ") ในบอท Lark แทน'
+                              : annWebhook?.has_secret
+                                ? 'บันทึก Secret ไว้แล้ว — เว้นว่างเพื่อใช้ค่าเดิม หรือกรอกใหม่เพื่อเปลี่ยน'
+                                : 'คัดลอก Secret จาก Lark Group Bot → Security Settings → Signature Verification'
                           }
-                          className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 py-2 text-xs text-slate-900 font-mono focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                          className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 py-2 text-xs text-slate-900 font-mono focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
                         />
                         <button
                           type="button"
@@ -1443,14 +1457,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                             <input
                               type={whShowSecret ? 'text' : 'password'}
                               value={whSecretInput}
-                              disabled={whClearSecret}
+                              disabled={whClearSecret || webhookStaticFallback}
                               onChange={(e) => setWhSecretInput(e.target.value)}
                               placeholder={
-                                cfg?.has_secret
-                                  ? 'บันทึก Secret ไว้แล้ว — เว้นว่างเพื่อใช้ค่าเดิม หรือกรอกใหม่เพื่อเปลี่ยน'
-                                  : 'คัดลอก Secret จาก Lark Group Bot → Security Settings → Signature Verification'
+                                webhookStaticFallback
+                                  ? 'โหมด Static ไม่รองรับ Signing Secret — กรุณาใช้ Custom Keywords (เช่น "เคส") ในบอท Lark แทน'
+                                  : cfg?.has_secret
+                                    ? 'บันทึก Secret ไว้แล้ว — เว้นว่างเพื่อใช้ค่าเดิม หรือกรอกใหม่เพื่อเปลี่ยน'
+                                    : 'คัดลอก Secret จาก Lark Group Bot → Security Settings → Signature Verification'
                               }
-                              className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 py-2 text-xs text-slate-900 font-mono focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                              className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 py-2 text-xs text-slate-900 font-mono focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
                             />
                             <button
                               type="button"

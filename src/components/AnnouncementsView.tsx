@@ -241,7 +241,14 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
       setWebhookStaticFallback(isWebhookStaticFallbackMode());
       if (res.webhook) setWebhookCfg(res.webhook);
       if (res.ok) {
-        onNotify('ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมบน Lark สำเร็จแล้ว', 'success');
+        const isStaticLark =
+          isWebhookStaticFallbackMode() && res.webhook?.platform === 'lark';
+        onNotify(
+          isStaticLark
+            ? 'ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมแล้ว (โหมด Static ส่งตรงจากเบราว์เซอร์ — กรุณาเช็กข้อความในกลุ่ม Lark หากไม่ขึ้นให้ตรวจ Custom Keywords เช่น "ประกาศ")'
+            : 'ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมบน Lark สำเร็จแล้ว',
+          'success'
+        );
       } else {
         const msg = res.error || 'ส่งข้อความทดสอบเข้ากลุ่มประกาศทีมไม่สำเร็จ';
         setErrorMsg(msg);
@@ -628,8 +635,8 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
                 Webhook นี้ใช้สำหรับส่งประกาศสำคัญของทีมเท่านั้น ไม่เกี่ยวข้องและไม่ปะปนกับห้องแชทแจ้งเตือนเคสของแต่ละทีม
               </p>
               {webhookStaticFallback && (
-                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 leading-relaxed">
-                  โหมดฐานข้อมูลคลาวด์ (Static Fallback): สามารถบันทึก URL และตั้งค่ากลุ่มประกาศลง Firestore ได้โดยไม่มี Error 404 แต่การยิงข้อความจริงเข้า Lark และ Signing Secret ต้องรันผ่านเซิร์ฟเวอร์ Node.js (`server.ts`)
+                <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900 leading-relaxed">
+                  โหมดฐานข้อมูลคลาวด์ + ส่งตรงจากเบราว์เซอร์ (Static Direct): สามารถบันทึก URL และยิงประกาศเข้ากลุ่ม Lark ได้ทันทีจากหน้าเว็บ (สำหรับบอท Lark ในโหมด Static แนะนำให้ตั้ง <span className="font-semibold">Custom Keywords</span> เช่น คำว่า &quot;ประกาศ&quot; แทน Signing Secret)
                 </div>
               )}
               {webhookCfg?.has_webhook && (
@@ -765,14 +772,16 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
                 <input
                   type={whShowSecret ? 'text' : 'password'}
                   value={whSecretInput}
-                  disabled={whClearSecret}
+                  disabled={whClearSecret || webhookStaticFallback}
                   onChange={(e) => setWhSecretInput(e.target.value)}
                   placeholder={
-                    webhookCfg?.has_secret
-                      ? 'บันทึก Secret ไว้แล้ว — เว้นว่างเพื่อใช้ค่าเดิม หรือกรอกใหม่เพื่อเปลี่ยน'
-                      : 'คัดลอก Secret จาก Lark Group Bot → Security Settings → Signature Verification'
+                    webhookStaticFallback
+                      ? 'โหมด Static ไม่รองรับ Signing Secret — กรุณาใช้ Custom Keywords (เช่น "ประกาศ") ในบอท Lark แทน'
+                      : webhookCfg?.has_secret
+                        ? 'บันทึก Secret ไว้แล้ว — เว้นว่างเพื่อใช้ค่าเดิม หรือกรอกใหม่เพื่อเปลี่ยน'
+                        : 'คัดลอก Secret จาก Lark Group Bot → Security Settings → Signature Verification'
                   }
-                  className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 py-2 text-xs text-slate-900 font-mono focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                  className="w-full rounded-lg border border-slate-300 bg-white pl-3 pr-9 py-2 text-xs text-slate-900 font-mono focus:border-blue-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
                 />
                 <button
                   type="button"

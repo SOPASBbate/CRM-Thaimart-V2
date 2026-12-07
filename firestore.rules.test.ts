@@ -87,11 +87,16 @@ import {
   sortAllAnnouncementsForManager,
 } from './src/lib/announcements.ts';
 import {
+  deliverWebhookFromBrowser,
   detectWebhookPlatformClient,
   isMissingBackendEndpointResponse,
   maskWebhookUrlClient,
   validateClientWebhookUrl,
 } from './src/lib/webhookService.ts';
+import {
+  buildAnnouncementWebhookPayload,
+  buildCaseWebhookPayload,
+} from './src/lib/webhookPayloads.ts';
 import type { CaseItem, Team, TeamAnnouncement, UserPublic } from './src/types.ts';
 
 function makeLocalMs(year: number, month: number, day: number, hour = 10, min = 0): number {
@@ -861,6 +866,130 @@ const afterReschedAt16 = enrichCasesForUser(
 assert.equal(afterReschedAt16.sla_state, 'due_today');
 assert.equal(afterReschedAt16.needs_ack, true);
 
-console.log(
-  'Verified all Firestore rule invariants, partial-update guards, append-only activity audit logs, SLA Date+Time & day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring & Firestore static fallback, FAQ & Category rules, Team Announcement Banner rules, TL+ service guards, AttachmentImage diagnostics, upload classification, and Hybrid Instant FAQ engine.'
+// Verify Static-mode browser-direct webhook delivery rules, SSRF IP guards, and shared payload parity
+const teamWebhooksRuleMatch = rulesSource.match(/match \/team_webhooks\/\{teamId\} \{[\s\S]*?\n    \}/);
+assert.ok(teamWebhooksRuleMatch, 'team_webhooks rule block must exist');
+assert.match(teamWebhooksRuleMatch[0], /allow get: if isActiveUser\(\) && isValidId\(teamId\);/);
+assert.match(teamWebhooksRuleMatch[0], /allow list: if isAdmin\(\);/);
+assert.match(teamWebhooksRuleMatch[0], /allow update: if isAdmin\(\) && isValidId\(teamId\)/);
+
+const webhookServiceSource = fs.readFileSync('src/lib/webhookService.ts', 'utf8');
+assert.doesNotMatch(
+  webhookServiceSource,
+  /ไม่สามารถทดสอบส่ง Webhook ในโหมด Static ได้|โหมด Static ยังไม่สามารถยิงข้อความเข้ากลุ่ม Lark อัตโนมัติได้/
 );
+assert.match(webhookServiceSource, /testTeamWebhookDirectlyFromFirestore/);
+assert.match(webhookServiceSource, /dispatchTeamWebhookDirectlyFromFirestore/);
+assert.match(webhookServiceSource, /testAnnouncementWebhookDirectlyFromFirestore/);
+assert.match(webhookServiceSource, /dispatchAnnouncementWebhookDirectlyFromFirestore/);
+
+// Client URL validator blocks private/reserved IPv4 & IPv6 literals
+for (const blockedUrl of [
+  'https://127.0.0.1/hook',
+  'https://10.0.0.8/hook',
+  'https://172.16.5.4/hook',
+  'https://192.168.1.50/hook',
+  'https://169.254.169.254/latest/meta-data',
+  'https://[::1]/hook',
+  'https://[fc00::1]/hook',
+]) {
+  assert.throws(() => validateClientWebhookUrl(blockedUrl), `Must reject ${blockedUrl}`);
+}
+
+// Verify shared case & announcement payload builders work identically for static mode
+const larkUrl = new URL('https://open.larksuite.com/open-apis/bot/v2/hook/test-hook-token');
+const caseLarkPayload = buildCaseWebhookPayload(
+  larkUrl,
+  {
+    eventType: 'sla_due',
+    title: 'เคสถึงกำหนด SLA',
+    message: 'เคส CASE-001 ถึงกำหนด SLA แล้ว',
+    caseId: 'case_1',
+    caseNo: 'CASE-001',
+    caseUrl: 'https://cdp-thaimart.7ideasbpi.biz/cases/CASE-001',
+    issueSummary: 'ร้านค้าติดต่อเรื่องยอดเงิน',
+    slaDueAt: '2026-12-06 · 14:30 น.',
+    actorName: 'CRM 1',
+    notePreview: '',
+  },
+  null
+) as { msg_type?: string; sign?: unknown; card?: { header?: { template?: string } } };
+assert.equal(caseLarkPayload.msg_type, 'interactive');
+assert.equal(caseLarkPayload.sign, undefined);
+assert.equal(caseLarkPayload.card?.header?.template, 'orange');
+
+const annCriticalPayload = buildAnnouncementWebhookPayload(
+  larkUrl,
+  {
+    announcementId: 'ann_1',
+    title: 'ระบบ OTP ขัดข้อง',
+    message: 'ทีม Tech กำลังแก้ไข',
+    severity: 'critical',
+    scopeTeamName: 'ทุกทีม (Global)',
+    referenceCaseNo: 'INC-101',
+    referenceCaseUrl: 'https://cdp-thaimart.7ideasbpi.biz/cases/INC-101',
+    actionGuide: 'แจ้งร้านค้ารอสักครู่ค่ะ',
+    expiresAt: '2026-12-07',
+    actorName: 'TL One',
+  },
+  null
+) as {
+  msg_type?: string;
+  card?: { header?: { template?: string; text_tag_list?: Array<{ color?: string }> } };
+};
+assert.equal(annCriticalPayload.msg_type, 'interactive');
+assert.equal(annCriticalPayload.card?.header?.template, 'carmine');
+assert.equal(annCriticalPayload.card?.header?.text_tag_list?.[0]?.color, 'blue');
+
+// Verify browser-direct delivery transport per platform
+const prevFetch = globalThis.fetch;
+try {
+  const captured: Array<{ url: string; mode?: RequestMode; contentType?: string; body?: string }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    captured.push({
+      url,
+      mode: init?.mode,
+      contentType: headers['Content-Type'],
+      body: typeof init?.body === 'string' ? init.body : undefined,
+    });
+    if (url.includes('open.larksuite.com')) {
+      return { type: 'opaque', ok: false, status: 0 } as unknown as Response;
+    }
+    if (url.includes('hooks.slack.com')) {
+      return new Response('ok', { status: 200 });
+    }
+    return new Response(JSON.stringify({ id: 'ok' }), { status: 200 });
+  }) as typeof fetch;
+
+  const larkRes = await deliverWebhookFromBrowser(
+    'https://open.larksuite.com/open-apis/bot/v2/hook/abc123456',
+    caseLarkPayload
+  );
+  assert.equal(larkRes.mode, 'no-cors');
+  assert.equal(captured[0].mode, 'no-cors');
+  assert.equal(captured[0].contentType, 'text/plain;charset=UTF-8');
+
+  const slackRes = await deliverWebhookFromBrowser(
+    'https://hooks.slack.com/services/T000/B000/XXXX',
+    { text: 'hello' }
+  );
+  assert.equal(slackRes.mode, 'cors');
+  assert.equal(captured[1].contentType, 'application/x-www-form-urlencoded;charset=UTF-8');
+  assert.ok(captured[1].body?.startsWith('payload='));
+
+  const discordRes = await deliverWebhookFromBrowser(
+    'https://discord.com/api/webhooks/12345/abcdef',
+    { content: 'hello' }
+  );
+  assert.equal(discordRes.mode, 'cors');
+  assert.equal(captured[2].contentType, 'application/json');
+} finally {
+  globalThis.fetch = prevFetch;
+}
+
+console.log(
+  'Verified all Firestore rule invariants, partial-update guards, append-only activity audit logs, SLA Date+Time & day-rollover logic, unlimited Mention resolution, CaseLink safety, webhook wiring & static browser-direct delivery, FAQ & Category rules, Team Announcement Banner rules, TL+ service guards, AttachmentImage diagnostics, upload classification, and Hybrid Instant FAQ engine.'
+);
+

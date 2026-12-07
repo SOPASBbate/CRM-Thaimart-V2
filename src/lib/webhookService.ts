@@ -12,6 +12,20 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
+import {
+  ALLOWED_WEBHOOK_EVENT_TYPES,
+  ALLOWED_WEBHOOK_PLATFORMS,
+  buildAnnouncementWebhookPayload,
+  buildCaseWebhookPayload,
+  buildDefaultWebhookMessage,
+  detectWebhookPlatformFromUrl,
+  extractWebhookBodyError,
+  formatWebhookEventTitle,
+  isPrivateOrReservedIpLiteral,
+  maskWebhookUrl,
+  sanitizeSafeHttpUrl,
+  VALID_WEBHOOK_ID_RE,
+} from './webhookPayloads.ts';
 import type {
   AnnouncementSeverity,
   AnnouncementWebhookConfig,
@@ -58,21 +72,68 @@ export const WEBHOOK_PLATFORM_LABELS: Record<WebhookPlatform, string> = {
   custom: 'Custom HTTPS',
 };
 
-const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
-const ALLOWED_WEBHOOK_EVENT_SET = new Set<WebhookEventType>(ALL_WEBHOOK_EVENTS);
-const ALLOWED_WEBHOOK_PLATFORMS = new Set<WebhookPlatform>([
-  'lark',
-  'discord',
-  'slack',
-  'google_chat',
-  'custom',
-]);
 const TRANSIENT_API_STATUSES = new Set([502, 503, 504]);
+const STATIC_DEDUP_STORAGE_KEY = 'crmdesk_static_webhook_dedup_v1';
+const MAX_CLIENT_DEDUP_KEYS = 400;
+const clientWebhookDedupKeys = new Set<string>();
+let clientDedupHydrated = false;
 
 let webhookStaticFallbackActive = false;
 
 export function isWebhookStaticFallbackMode(): boolean {
   return webhookStaticFallbackActive;
+}
+
+function hydrateClientDedupKeys(): void {
+  if (clientDedupHydrated) return;
+  clientDedupHydrated = true;
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.sessionStorage.getItem(STATIC_DEDUP_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed.slice(-MAX_CLIENT_DEDUP_KEYS)) {
+        if (typeof item === 'string' && item) {
+          clientWebhookDedupKeys.add(item);
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function persistClientDedupKeys(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const arr = Array.from(clientWebhookDedupKeys).slice(-MAX_CLIENT_DEDUP_KEYS);
+    window.sessionStorage.setItem(STATIC_DEDUP_STORAGE_KEY, JSON.stringify(arr));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function claimClientDedupKey(key: string): boolean {
+  hydrateClientDedupKeys();
+  if (clientWebhookDedupKeys.has(key)) {
+    return false;
+  }
+  if (clientWebhookDedupKeys.size >= MAX_CLIENT_DEDUP_KEYS) {
+    const oldest = clientWebhookDedupKeys.values().next().value;
+    if (oldest) {
+      clientWebhookDedupKeys.delete(oldest);
+    }
+  }
+  clientWebhookDedupKeys.add(key);
+  persistClientDedupKeys();
+  return true;
+}
+
+function releaseClientDedupKey(key: string): void {
+  if (clientWebhookDedupKeys.delete(key)) {
+    persistClientDedupKeys();
+  }
 }
 
 function timestampToIsoOrNull(value: unknown): string | null {
@@ -124,48 +185,11 @@ export function isMissingBackendEndpointResponse(
 }
 
 export function detectWebhookPlatformClient(rawUrl: string): WebhookPlatform {
-  if (!rawUrl) return 'custom';
-  try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    if (
-      host === 'open.larksuite.com' ||
-      host.endsWith('.larksuite.com') ||
-      host === 'open.feishu.cn' ||
-      host.endsWith('.feishu.cn')
-    ) {
-      return 'lark';
-    }
-    if (
-      host === 'discord.com' ||
-      host.endsWith('.discord.com') ||
-      host === 'discordapp.com' ||
-      host.endsWith('.discordapp.com')
-    ) {
-      return 'discord';
-    }
-    if (host === 'hooks.slack.com') {
-      return 'slack';
-    }
-    if (host === 'chat.googleapis.com') {
-      return 'google_chat';
-    }
-    return 'custom';
-  } catch {
-    return 'custom';
-  }
+  return detectWebhookPlatformFromUrl(rawUrl);
 }
 
 export function maskWebhookUrlClient(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    const pathParts = parsed.pathname.split('/').filter(Boolean);
-    const tail = pathParts.length > 0 ? pathParts[pathParts.length - 1] : '';
-    const visibleTail = tail.length > 6 ? `...${tail.slice(-4)}` : '...';
-    const prefix = pathParts.length > 1 ? `/${pathParts.slice(0, -1).join('/')}` : '';
-    return `${parsed.origin}${prefix}/${visibleTail}`;
-  } catch {
-    return '***';
-  }
+  return maskWebhookUrl(rawUrl);
 }
 
 export function validateClientWebhookUrl(rawUrl: string): string {
@@ -201,7 +225,176 @@ export function validateClientWebhookUrl(rawUrl: string): string {
   ) {
     throw new Error('ไม่อนุญาตให้ใช้ที่อยู่เครือข่ายภายในหรือ localhost');
   }
+  if (isPrivateOrReservedIpLiteral(hostname)) {
+    throw new Error('ไม่อนุญาตให้ใช้ที่อยู่ IP ภายในหรือ IP ต้องห้ามสำหรับ Webhook');
+  }
   return parsed.toString();
+}
+
+export async function deliverWebhookFromBrowser(
+  rawUrl: string,
+  bodyPayload: Record<string, unknown>,
+  platformOverride?: WebhookPlatform
+): Promise<{ mode: 'cors' | 'no-cors' }> {
+  const validatedUrl = validateClientWebhookUrl(rawUrl);
+  const platform = platformOverride ?? detectWebhookPlatformClient(validatedUrl);
+  const jsonBody = JSON.stringify(bodyPayload);
+
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), 8000);
+
+  try {
+    if (platform === 'lark') {
+      // Lark Custom Bot v2 accepts text/plain JSON without CORS preflight in no-cors mode
+      const resp = await fetch(validatedUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: {
+          'Content-Type': 'text/plain;charset=UTF-8',
+        },
+        body: jsonBody,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (resp.type === 'opaque') {
+        return { mode: 'no-cors' };
+      }
+      const respText = await resp.text().catch(() => '');
+      if (!resp.ok) {
+        const bodyErr = extractWebhookBodyError(respText, platform);
+        throw new Error(
+          bodyErr
+            ? `HTTP ${resp.status} — ${bodyErr}`
+            : `HTTP ${resp.status}${respText ? `: ${respText.slice(0, 140)}` : ''}`
+        );
+      }
+      const apiErr = extractWebhookBodyError(respText, platform);
+      if (apiErr) {
+        throw new Error(apiErr);
+      }
+      return { mode: 'cors' };
+    }
+
+    if (platform === 'slack') {
+      // Slack accepts form-encoded payload=<JSON> with Access-Control-Allow-Origin: *
+      const formBody = new URLSearchParams({ payload: jsonBody }).toString();
+      const resp = await fetch(validatedUrl, {
+        method: 'POST',
+        mode: 'cors',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        },
+        body: formBody,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      const respText = await resp.text().catch(() => '');
+      if (!resp.ok) {
+        const bodyErr = extractWebhookBodyError(respText, platform);
+        throw new Error(
+          bodyErr
+            ? `HTTP ${resp.status} — ${bodyErr}`
+            : `HTTP ${resp.status}${respText ? `: ${respText.slice(0, 140)}` : ''}`
+        );
+      }
+      const apiErr = extractWebhookBodyError(respText, platform);
+      if (apiErr) {
+        throw new Error(apiErr);
+      }
+      return { mode: 'cors' };
+    }
+
+    if (platform === 'discord' || platform === 'google_chat') {
+      const resp = await fetch(validatedUrl, {
+        method: 'POST',
+        mode: 'cors',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: jsonBody,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      const respText = await resp.text().catch(() => '');
+      if (!resp.ok) {
+        const bodyErr = extractWebhookBodyError(respText, platform);
+        throw new Error(
+          bodyErr
+            ? `HTTP ${resp.status} — ${bodyErr}`
+            : `HTTP ${resp.status}${respText ? `: ${respText.slice(0, 140)}` : ''}`
+        );
+      }
+      const apiErr = extractWebhookBodyError(respText, platform);
+      if (apiErr) {
+        throw new Error(apiErr);
+      }
+      return { mode: 'cors' };
+    }
+
+    // Custom HTTPS endpoint: try CORS JSON first, then fallback to CORS-simple no-cors if blocked
+    try {
+      const resp = await fetch(validatedUrl, {
+        method: 'POST',
+        mode: 'cors',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: jsonBody,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      const respText = await resp.text().catch(() => '');
+      if (!resp.ok) {
+        const bodyErr = extractWebhookBodyError(respText, platform);
+        throw new Error(
+          bodyErr
+            ? `HTTP ${resp.status} — ${bodyErr}`
+            : `HTTP ${resp.status}${respText ? `: ${respText.slice(0, 140)}` : ''}`
+        );
+      }
+      const apiErr = extractWebhookBodyError(respText, platform);
+      if (apiErr) {
+        throw new Error(apiErr);
+      }
+      return { mode: 'cors' };
+    } catch (corsErr) {
+      if (!(corsErr instanceof TypeError)) {
+        throw corsErr;
+      }
+      const fallbackResp = await fetch(validatedUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: {
+          'Content-Type': 'text/plain;charset=UTF-8',
+        },
+        body: jsonBody,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      if (fallbackResp.type === 'opaque') {
+        return { mode: 'no-cors' };
+      }
+      const respText = await fallbackResp.text().catch(() => '');
+      if (!fallbackResp.ok) {
+        throw new Error(
+          `HTTP ${fallbackResp.status}${respText ? `: ${respText.slice(0, 140)}` : ''}`
+        );
+      }
+      return { mode: 'cors' };
+    }
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('หมดเวลาเชื่อมต่อปลายทาง Webhook (เกิน 8 วินาที)');
+    }
+    if (err instanceof TypeError) {
+      throw new Error(
+        'ไม่สามารถส่งคำขอไปยังปลายทาง Webhook จากเบราว์เซอร์ได้ (กรุณาตรวจสอบ URL หรือเครือข่าย)'
+      );
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+  }
 }
 
 async function getAuthHeaders(includeJson = false): Promise<Record<string, string>> {
@@ -276,7 +469,7 @@ function normalizeTeamWebhookFromFirestore(
     : detectWebhookPlatformClient(rawUrl);
   const events = Array.isArray(data.events)
     ? data.events.filter((ev): ev is WebhookEventType =>
-        typeof ev === 'string' && ALLOWED_WEBHOOK_EVENT_SET.has(ev as WebhookEventType)
+        typeof ev === 'string' && ALLOWED_WEBHOOK_EVENT_TYPES.has(ev as WebhookEventType)
       )
     : [];
   const lastStatus =
@@ -380,14 +573,19 @@ async function saveTeamWebhookToFirestore(
     throw new Error('กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
   }
   const cleanTeamId = teamId.trim();
-  if (!VALID_ID_RE.test(cleanTeamId)) {
+  if (!VALID_WEBHOOK_ID_RE.test(cleanTeamId)) {
     throw new Error('รหัสทีมไม่ถูกต้อง');
+  }
+  if (typeof payload.signing_secret === 'string' && payload.signing_secret.trim().length > 0) {
+    throw new Error(
+      'โหมด Static ไม่รองรับการเก็บ Signing Secret บนเบราว์เซอร์ — กรุณาเว้นว่างช่อง Signing Secret และตั้งค่า Custom Keywords ในบอท Lark (เช่น คำว่า "เคส") แทน'
+    );
   }
 
   const events = Array.from(
     new Set(
       (Array.isArray(payload.events) ? payload.events : []).filter((ev): ev is WebhookEventType =>
-        ALLOWED_WEBHOOK_EVENT_SET.has(ev)
+        ALLOWED_WEBHOOK_EVENT_TYPES.has(ev)
       )
     )
   ).slice(0, 8);
@@ -479,7 +677,7 @@ async function deleteTeamWebhookFromFirestore(teamId: string): Promise<void> {
     throw new Error('กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
   }
   const cleanTeamId = teamId.trim();
-  if (!VALID_ID_RE.test(cleanTeamId)) {
+  if (!VALID_WEBHOOK_ID_RE.test(cleanTeamId)) {
     throw new Error('รหัสทีมไม่ถูกต้อง');
   }
   const docPath = `team_webhooks/${cleanTeamId}`;
@@ -488,6 +686,214 @@ async function deleteTeamWebhookFromFirestore(teamId: string): Promise<void> {
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, docPath);
   }
+}
+
+async function testTeamWebhookDirectlyFromFirestore(
+  teamId: string,
+  teamName: string
+): Promise<{ ok: boolean; error?: string; webhook?: TeamWebhookConfig }> {
+  const user = auth.currentUser;
+  if (!user) {
+    return { ok: false, error: 'กรุณาเข้าสู่ระบบใหม่อีกครั้ง' };
+  }
+  const cleanTeamId = teamId.trim();
+  if (!VALID_WEBHOOK_ID_RE.test(cleanTeamId)) {
+    return { ok: false, error: 'รหัสทีมไม่ถูกต้อง' };
+  }
+
+  const docPath = `team_webhooks/${cleanTeamId}`;
+  const docRef = doc(db, 'team_webhooks', cleanTeamId);
+  let snap;
+  try {
+    snap = await getDoc(docRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, docPath);
+  }
+
+  if (!snap.exists()) {
+    return { ok: false, error: 'ยังไม่ได้ตั้งค่า Webhook สำหรับทีมนี้' };
+  }
+
+  const rawData = snap.data() as Record<string, unknown>;
+  const rawUrl = typeof rawData.webhook_url === 'string' ? rawData.webhook_url.trim() : '';
+  if (!rawUrl) {
+    return { ok: false, error: 'ยังไม่ได้ตั้งค่า Webhook สำหรับทีมนี้' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const actorName = (user.displayName || '').trim().slice(0, 120) || 'Admin';
+  const cleanTeamName = teamName.trim().slice(0, 80) || cleanTeamId;
+
+  let deliveryError = '';
+  try {
+    const validUrl = validateClientWebhookUrl(rawUrl);
+    const bodyPayload = buildCaseWebhookPayload(
+      new URL(validUrl),
+      {
+        eventType: 'mention',
+        title: `ทดสอบ Webhook — ทีม ${cleanTeamName}`,
+        message: 'การเชื่อมต่อห้องแชทกับ CRM Desk สำเร็จ พร้อมรับแจ้งเตือน Escalate, @Mention และ SLA',
+        caseId: 'test',
+        caseNo: 'CRM-TEST-001',
+        caseUrl: '',
+        issueSummary: 'ข้อความทดสอบการเชื่อมต่อห้องแชท',
+        slaDueAt: nowIso.slice(0, 10),
+        actorName,
+        notePreview: 'ทดสอบส่งจากหน้าจัดการทีม CRM Desk (Static Direct)',
+        isTest: true,
+      },
+      null
+    );
+    await deliverWebhookFromBrowser(validUrl, bodyPayload);
+  } catch (err) {
+    deliveryError =
+      err instanceof Error ? err.message.slice(0, 300) : 'ไม่สามารถส่งข้อความทดสอบได้';
+  }
+
+  const nextStatus = deliveryError ? 'error' : 'success';
+  try {
+    await updateDoc(docRef, {
+      last_status: nextStatus,
+      last_error: deliveryError,
+      last_sent_at: nowIso,
+      updated_by: user.uid,
+      updated_at: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking status audit update
+  }
+
+  const updatedWebhook: TeamWebhookConfig = {
+    ...normalizeTeamWebhookFromFirestore(cleanTeamId, rawData),
+    last_status: nextStatus,
+    last_error: deliveryError,
+    last_sent_at: nowIso,
+    updated_at: nowIso,
+    storage_source: 'firestore',
+  };
+
+  if (deliveryError) {
+    return { ok: false, error: deliveryError, webhook: updatedWebhook };
+  }
+  return { ok: true, webhook: updatedWebhook };
+}
+
+async function dispatchTeamWebhookDirectlyFromFirestore(payload: {
+  eventType: WebhookEventType;
+  teamIds: string[];
+  caseId: string;
+  caseNo: string;
+  caseUrl?: string;
+  issueSummary?: string;
+  slaDueAt?: string;
+  actorName?: string;
+  notePreview?: string;
+  extraInfo?: string;
+  dedupKey?: string;
+}): Promise<{ ok: boolean; sent: number }> {
+  const user = auth.currentUser;
+  if (!user) {
+    return { ok: false, sent: 0 };
+  }
+  if (!ALLOWED_WEBHOOK_EVENT_TYPES.has(payload.eventType)) {
+    return { ok: false, sent: 0 };
+  }
+  const caseId = payload.caseId.trim();
+  if (!VALID_WEBHOOK_ID_RE.test(caseId)) {
+    return { ok: false, sent: 0 };
+  }
+
+  const teamIds = Array.from(
+    new Set(
+      payload.teamIds
+        .map((t) => t.trim())
+        .filter((t) => VALID_WEBHOOK_ID_RE.test(t))
+    )
+  ).slice(0, 20);
+  if (teamIds.length === 0) {
+    return { ok: true, sent: 0 };
+  }
+
+  const caseNo = (payload.caseNo || caseId).trim().slice(0, 200) || caseId;
+  const caseUrl = sanitizeSafeHttpUrl(payload.caseUrl);
+  const issueSummary = (payload.issueSummary ?? '').trim().slice(0, 300);
+  const slaDueAt = (payload.slaDueAt ?? '').trim().slice(0, 64);
+  const actorName = (payload.actorName || user.displayName || '').trim().slice(0, 120) || 'ผู้ใช้งาน';
+  const notePreview = (payload.notePreview ?? '').trim().slice(0, 400);
+  const extraInfo = (payload.extraInfo ?? '').trim().slice(0, 400);
+  const rawDedup = typeof payload.dedupKey === 'string' ? payload.dedupKey.trim().slice(0, 180) : '';
+
+  const title = formatWebhookEventTitle(payload.eventType);
+  const message = buildDefaultWebhookMessage({
+    eventType: payload.eventType,
+    caseNo,
+    actorName,
+    slaDueAt,
+    extraInfo,
+  });
+
+  let attempted = 0;
+  let sentCount = 0;
+
+  await Promise.allSettled(
+    teamIds.map(async (teamId) => {
+      let snap;
+      try {
+        snap = await getDoc(doc(db, 'team_webhooks', teamId));
+      } catch {
+        return;
+      }
+      if (!snap.exists()) return;
+
+      const data = snap.data() as Record<string, unknown>;
+      const rawUrl = typeof data.webhook_url === 'string' ? data.webhook_url.trim() : '';
+      if (!rawUrl || data.enabled === false) return;
+
+      const allowedEvents = Array.isArray(data.events)
+        ? data.events.filter((ev): ev is WebhookEventType =>
+            typeof ev === 'string' && ALLOWED_WEBHOOK_EVENT_TYPES.has(ev as WebhookEventType)
+          )
+        : [];
+      if (!allowedEvents.includes(payload.eventType)) return;
+
+      const scopedDedup = rawDedup ? `${rawDedup}:${teamId}` : '';
+      if (scopedDedup && !claimClientDedupKey(scopedDedup)) {
+        return;
+      }
+
+      attempted += 1;
+      try {
+        const validUrl = validateClientWebhookUrl(rawUrl);
+        const bodyPayload = buildCaseWebhookPayload(
+          new URL(validUrl),
+          {
+            eventType: payload.eventType,
+            title,
+            message,
+            caseId,
+            caseNo,
+            caseUrl,
+            issueSummary,
+            slaDueAt,
+            actorName,
+            notePreview,
+          },
+          null
+        );
+        await deliverWebhookFromBrowser(validUrl, bodyPayload);
+        sentCount += 1;
+      } catch {
+        if (scopedDedup) {
+          releaseClientDedupKey(scopedDedup);
+        }
+      }
+    })
+  );
+
+  return {
+    ok: sentCount > 0 || attempted === 0,
+    sent: sentCount,
+  };
 }
 
 async function readAnnouncementWebhookFromFirestore(): Promise<AnnouncementWebhookConfig> {
@@ -515,6 +921,11 @@ async function saveAnnouncementWebhookToFirestore(payload: {
   const uid = auth.currentUser?.uid;
   if (!uid) {
     throw new Error('กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
+  }
+  if (typeof payload.signing_secret === 'string' && payload.signing_secret.trim().length > 0) {
+    throw new Error(
+      'โหมด Static ไม่รองรับการเก็บ Signing Secret บนเบราว์เซอร์ — กรุณาเว้นว่างช่อง Signing Secret และตั้งค่า Custom Keywords ในบอท Lark (เช่น คำว่า "ประกาศ") แทน'
+    );
   }
 
   const docPath = 'announcement_webhook/default';
@@ -618,6 +1029,211 @@ async function deleteAnnouncementWebhookFromFirestore(): Promise<void> {
   }
 }
 
+async function testAnnouncementWebhookDirectlyFromFirestore(): Promise<{
+  ok: boolean;
+  error?: string;
+  webhook?: AnnouncementWebhookConfig;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    return { ok: false, error: 'กรุณาเข้าสู่ระบบใหม่อีกครั้ง' };
+  }
+
+  const docPath = 'announcement_webhook/default';
+  const docRef = doc(db, 'announcement_webhook', 'default');
+  let snap;
+  try {
+    snap = await getDoc(docRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, docPath);
+  }
+
+  if (!snap.exists()) {
+    return { ok: false, error: 'ยังไม่ได้ตั้งค่า Webhook สำหรับกลุ่มประกาศทีม' };
+  }
+
+  const rawData = snap.data() as Record<string, unknown>;
+  const rawUrl = typeof rawData.webhook_url === 'string' ? rawData.webhook_url.trim() : '';
+  if (!rawUrl) {
+    return { ok: false, error: 'ยังไม่ได้ตั้งค่า Webhook สำหรับกลุ่มประกาศทีม' };
+  }
+
+  const channelName =
+    typeof rawData.channel_name === 'string' && rawData.channel_name.trim()
+      ? rawData.channel_name.trim()
+      : '';
+  const nowIso = new Date().toISOString();
+  const actorName = (user.displayName || '').trim().slice(0, 120) || 'TL / Admin';
+
+  let deliveryError = '';
+  try {
+    const validUrl = validateClientWebhookUrl(rawUrl);
+    const bodyPayload = buildAnnouncementWebhookPayload(
+      new URL(validUrl),
+      {
+        announcementId: 'test',
+        title: `ทดสอบกลุ่มประกาศทีม${channelName ? ` — ${channelName}` : ''}`,
+        message:
+          'เชื่อมต่อห้องแชทสำหรับประกาศทีมสำเร็จแล้ว ข้อความประกาศสำคัญของทีมจะถูกส่งเข้ากลุ่มนี้แยกจากแจ้งเตือนเคสทันที',
+        severity: 'info',
+        scopeTeamName: 'ทุกทีม (Global)',
+        referenceCaseNo: '',
+        referenceCaseUrl: '',
+        actionGuide:
+          'ตัวอย่างสคริปต์: ขออภัยในความไม่สะดวก ขณะนี้ทีมงานกำลังดำเนินการแก้ไขอย่างเร่งด่วนค่ะ',
+        expiresAt: nowIso.slice(0, 10),
+        actorName,
+        isTest: true,
+      },
+      null
+    );
+    await deliverWebhookFromBrowser(validUrl, bodyPayload);
+  } catch (err) {
+    deliveryError =
+      err instanceof Error ? err.message.slice(0, 300) : 'ไม่สามารถส่งข้อความทดสอบได้';
+  }
+
+  const nextStatus = deliveryError ? 'error' : 'success';
+  try {
+    await updateDoc(docRef, {
+      last_status: nextStatus,
+      last_error: deliveryError,
+      last_sent_at: nowIso,
+      updated_by: user.uid,
+      updated_at: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking status audit update
+  }
+
+  const updatedWebhook: AnnouncementWebhookConfig = {
+    ...normalizeAnnouncementWebhookFromFirestore(rawData),
+    last_status: nextStatus,
+    last_error: deliveryError,
+    last_sent_at: nowIso,
+    updated_at: nowIso,
+    storage_source: 'firestore',
+  };
+
+  if (deliveryError) {
+    return { ok: false, error: deliveryError, webhook: updatedWebhook };
+  }
+  return { ok: true, webhook: updatedWebhook };
+}
+
+async function dispatchAnnouncementWebhookDirectlyFromFirestore(payload: {
+  announcementId?: string;
+  title: string;
+  message: string;
+  severity: AnnouncementSeverity;
+  scopeTeamName: string;
+  referenceCaseNo?: string;
+  referenceCaseUrl?: string;
+  actionGuide?: string;
+  expiresAt?: string;
+  actorName?: string;
+}): Promise<{
+  ok: boolean;
+  sent: boolean;
+  skippedReason?: 'not_configured' | 'disabled';
+  error?: string;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    return { ok: false, sent: false, error: 'กรุณาเข้าสู่ระบบใหม่อีกครั้ง' };
+  }
+
+  const docPath = 'announcement_webhook/default';
+  const docRef = doc(db, 'announcement_webhook', 'default');
+  let snap;
+  try {
+    snap = await getDoc(docRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, docPath);
+  }
+
+  if (!snap.exists()) {
+    return { ok: true, sent: false, skippedReason: 'not_configured' };
+  }
+
+  const rawData = snap.data() as Record<string, unknown>;
+  const rawUrl = typeof rawData.webhook_url === 'string' ? rawData.webhook_url.trim() : '';
+  if (!rawUrl) {
+    return { ok: true, sent: false, skippedReason: 'not_configured' };
+  }
+  if (rawData.enabled === false) {
+    return { ok: true, sent: false, skippedReason: 'disabled' };
+  }
+
+  const title = (payload.title ?? '').trim().slice(0, 140);
+  const message = (payload.message ?? '').trim().slice(0, 2000);
+  if (!title || !message) {
+    return {
+      ok: false,
+      sent: false,
+      error: 'กรุณาระบุหัวข้อและรายละเอียดประกาศก่อนส่งเข้ากลุ่ม Lark',
+    };
+  }
+
+  const rawAnnId = (payload.announcementId ?? '').trim();
+  const announcementId = VALID_WEBHOOK_ID_RE.test(rawAnnId) ? rawAnnId : 'announcement';
+  const severity: AnnouncementSeverity =
+    payload.severity === 'critical' || payload.severity === 'warning'
+      ? payload.severity
+      : 'info';
+  const scopeTeamName = (payload.scopeTeamName ?? '').trim().slice(0, 100) || 'ทุกทีม (Global)';
+  const referenceCaseNo = (payload.referenceCaseNo ?? '').trim().slice(0, 120);
+  const referenceCaseUrl = sanitizeSafeHttpUrl(payload.referenceCaseUrl);
+  const actionGuide = (payload.actionGuide ?? '').trim().slice(0, 1000);
+  const expiresAt = (payload.expiresAt ?? '').trim().slice(0, 32);
+  const actorName =
+    (payload.actorName || user.displayName || '').trim().slice(0, 120) || 'หัวหน้าทีม / Admin';
+
+  const nowIso = new Date().toISOString();
+  let deliveryError = '';
+
+  try {
+    const validUrl = validateClientWebhookUrl(rawUrl);
+    const bodyPayload = buildAnnouncementWebhookPayload(
+      new URL(validUrl),
+      {
+        announcementId,
+        title,
+        message,
+        severity,
+        scopeTeamName,
+        referenceCaseNo,
+        referenceCaseUrl,
+        actionGuide,
+        expiresAt,
+        actorName,
+      },
+      null
+    );
+    await deliverWebhookFromBrowser(validUrl, bodyPayload);
+  } catch (err) {
+    deliveryError =
+      err instanceof Error ? err.message.slice(0, 300) : 'ไม่สามารถส่งประกาศไปยังกลุ่ม Lark ได้';
+  }
+
+  try {
+    await updateDoc(docRef, {
+      last_status: deliveryError ? 'error' : 'success',
+      last_error: deliveryError,
+      last_sent_at: nowIso,
+      updated_by: user.uid,
+      updated_at: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking status audit update
+  }
+
+  if (deliveryError) {
+    return { ok: false, sent: false, error: deliveryError };
+  }
+  return { ok: true, sent: true };
+}
+
 export async function fetchAdminTeamWebhooks(): Promise<TeamWebhookConfig[]> {
   const headers = await getAuthHeaders();
   try {
@@ -683,6 +1299,8 @@ export async function testAdminTeamWebhook(
   teamName: string
 ): Promise<{ ok: boolean; error?: string; webhook?: TeamWebhookConfig }> {
   const headers = await getAuthHeaders(true);
+  let shouldUseStaticFallback = false;
+
   try {
     const resp = await fetchWithApiRetry(`/api/admin/webhooks/${encodeURIComponent(teamId)}/test`, {
       method: 'POST',
@@ -699,37 +1317,44 @@ export async function testAdminTeamWebhook(
     const contentType = resp.headers.get('content-type') || '';
     const text = await resp.text();
     if (isMissingBackendEndpointResponse(resp.status, contentType, text)) {
-      webhookStaticFallbackActive = true;
+      shouldUseStaticFallback = true;
+    } else {
+      webhookStaticFallbackActive = false;
+      try {
+        const data = JSON.parse(text || '{}') as {
+          ok?: boolean;
+          error?: string;
+          webhook?: TeamWebhookConfig;
+        };
+        return {
+          ok: Boolean(data.ok && resp.ok),
+          error: data.error,
+          webhook: data.webhook ? { ...data.webhook, storage_source: 'server' } : undefined,
+        };
+      } catch {
+        return {
+          ok: false,
+          error: `ไม่สามารถทดสอบส่ง Webhook ได้ (HTTP ${resp.status})`,
+        };
+      }
+    }
+  } catch (err) {
+    if (err instanceof TypeError) {
+      shouldUseStaticFallback = true;
+    } else {
       return {
         ok: false,
-        error:
-          'ไม่สามารถทดสอบส่ง Webhook ในโหมด Static ได้ — บันทึกการตั้งค่าลงฐานข้อมูลแล้ว แต่การส่งข้อความเข้า Lark/Discord/Slack ต้องรันผ่านเซิร์ฟเวอร์ Node.js (server.ts)',
+        error: err instanceof Error ? err.message : 'ไม่สามารถทดสอบส่ง Webhook ได้',
       };
     }
-    try {
-      const data = JSON.parse(text || '{}') as {
-        ok?: boolean;
-        error?: string;
-        webhook?: TeamWebhookConfig;
-      };
-      return {
-        ok: Boolean(data.ok && resp.ok),
-        error: data.error,
-        webhook: data.webhook,
-      };
-    } catch {
-      return {
-        ok: false,
-        error: `ไม่สามารถทดสอบส่ง Webhook ได้ (HTTP ${resp.status})`,
-      };
-    }
-  } catch {
-    return {
-      ok: false,
-      error:
-        'ไม่สามารถเชื่อมต่อ API หลังบ้านเพื่อทดสอบส่ง Webhook ได้ (กรุณารันผ่านเซิร์ฟเวอร์ Node.js)',
-    };
   }
+
+  if (shouldUseStaticFallback) {
+    webhookStaticFallbackActive = true;
+    return testTeamWebhookDirectlyFromFirestore(teamId, teamName);
+  }
+
+  return { ok: false, error: 'ไม่สามารถทดสอบส่ง Webhook ได้' };
 }
 
 export async function deleteAdminTeamWebhook(teamId: string): Promise<void> {
@@ -778,6 +1403,8 @@ export async function dispatchTeamWebhook(payload: {
   if (!user) {
     return { ok: false, sent: 0 };
   }
+
+  let shouldUseStaticFallback = false;
   try {
     const idToken = await user.getIdToken();
     const resp = await fetch('/api/webhooks/dispatch', {
@@ -791,22 +1418,37 @@ export async function dispatchTeamWebhook(payload: {
         teamIds: cleanTeams,
       }),
     });
-    if (!resp.ok) {
-      return { ok: false, sent: 0 };
-    }
     const contentType = resp.headers.get('content-type') || '';
     const text = await resp.text();
     if (isMissingBackendEndpointResponse(resp.status, contentType, text)) {
+      shouldUseStaticFallback = true;
+    } else if (!resp.ok) {
+      return { ok: false, sent: 0 };
+    } else {
+      webhookStaticFallbackActive = false;
+      const data = JSON.parse(text || '{}') as { ok?: boolean; sent?: number };
+      return {
+        ok: Boolean(data.ok),
+        sent: typeof data.sent === 'number' ? data.sent : 0,
+      };
+    }
+  } catch (err) {
+    if (err instanceof TypeError) {
+      shouldUseStaticFallback = true;
+    } else {
       return { ok: false, sent: 0 };
     }
-    const data = JSON.parse(text || '{}') as { ok?: boolean; sent?: number };
-    return {
-      ok: Boolean(data.ok),
-      sent: typeof data.sent === 'number' ? data.sent : 0,
-    };
-  } catch {
-    return { ok: false, sent: 0 };
   }
+
+  if (shouldUseStaticFallback) {
+    webhookStaticFallbackActive = true;
+    return dispatchTeamWebhookDirectlyFromFirestore({
+      ...payload,
+      teamIds: cleanTeams,
+    });
+  }
+
+  return { ok: false, sent: 0 };
 }
 
 // ==================== DEDICATED ANNOUNCEMENT WEBHOOK (SEPARATE FROM CASE WEBHOOKS) ====================
@@ -874,6 +1516,8 @@ export async function testAnnouncementWebhook(): Promise<{
   webhook?: AnnouncementWebhookConfig;
 }> {
   const headers = await getAuthHeaders();
+  let shouldUseStaticFallback = false;
+
   try {
     const resp = await fetchWithApiRetry('/api/announcements/webhook/test', {
       method: 'POST',
@@ -889,37 +1533,44 @@ export async function testAnnouncementWebhook(): Promise<{
     const contentType = resp.headers.get('content-type') || '';
     const text = await resp.text();
     if (isMissingBackendEndpointResponse(resp.status, contentType, text)) {
-      webhookStaticFallbackActive = true;
+      shouldUseStaticFallback = true;
+    } else {
+      webhookStaticFallbackActive = false;
+      try {
+        const data = JSON.parse(text || '{}') as {
+          ok?: boolean;
+          error?: string;
+          webhook?: AnnouncementWebhookConfig;
+        };
+        return {
+          ok: Boolean(data.ok && resp.ok),
+          error: data.error,
+          webhook: data.webhook ? { ...data.webhook, storage_source: 'server' } : undefined,
+        };
+      } catch {
+        return {
+          ok: false,
+          error: `ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้ (HTTP ${resp.status})`,
+        };
+      }
+    }
+  } catch (err) {
+    if (err instanceof TypeError) {
+      shouldUseStaticFallback = true;
+    } else {
       return {
         ok: false,
-        error:
-          'ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมในโหมด Static ได้ — บันทึกการตั้งค่าลงฐานข้อมูลแล้ว แต่การส่งข้อความเข้า Lark ต้องรันผ่านเซิร์ฟเวอร์ Node.js (server.ts)',
+        error: err instanceof Error ? err.message : 'ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้',
       };
     }
-    try {
-      const data = JSON.parse(text || '{}') as {
-        ok?: boolean;
-        error?: string;
-        webhook?: AnnouncementWebhookConfig;
-      };
-      return {
-        ok: Boolean(data.ok && resp.ok),
-        error: data.error,
-        webhook: data.webhook,
-      };
-    } catch {
-      return {
-        ok: false,
-        error: `ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้ (HTTP ${resp.status})`,
-      };
-    }
-  } catch {
-    return {
-      ok: false,
-      error:
-        'ไม่สามารถเชื่อมต่อ API หลังบ้านเพื่อทดสอบส่งเข้ากลุ่มประกาศทีมได้ (กรุณารันผ่านเซิร์ฟเวอร์ Node.js)',
-    };
   }
+
+  if (shouldUseStaticFallback) {
+    webhookStaticFallbackActive = true;
+    return testAnnouncementWebhookDirectlyFromFirestore();
+  }
+
+  return { ok: false, error: 'ไม่สามารถทดสอบส่งเข้ากลุ่มประกาศทีมได้' };
 }
 
 export async function deleteAnnouncementWebhook(): Promise<void> {
@@ -965,6 +1616,8 @@ export async function dispatchAnnouncementWebhook(payload: {
   skippedReason?: 'not_configured' | 'disabled';
   error?: string;
 }> {
+  let shouldUseStaticFallback = false;
+
   try {
     const headers = await getAuthHeaders(true);
     const resp = await fetchWithApiRetry('/api/announcements/webhook/dispatch', {
@@ -983,31 +1636,42 @@ export async function dispatchAnnouncementWebhook(payload: {
     const contentType = resp.headers.get('content-type') || '';
     const text = await resp.text();
     if (isMissingBackendEndpointResponse(resp.status, contentType, text)) {
-      webhookStaticFallbackActive = true;
+      shouldUseStaticFallback = true;
+    } else {
+      webhookStaticFallbackActive = false;
+      const data = JSON.parse(text || '{}') as {
+        ok?: boolean;
+        sent?: boolean;
+        skippedReason?: 'not_configured' | 'disabled';
+        error?: string;
+      };
+      return {
+        ok: Boolean(data.ok && resp.ok),
+        sent: Boolean(data.sent),
+        skippedReason: data.skippedReason,
+        error: data.error,
+      };
+    }
+  } catch (err) {
+    if (err instanceof TypeError) {
+      shouldUseStaticFallback = true;
+    } else {
       return {
         ok: false,
         sent: false,
-        error:
-          'บันทึกประกาศบนหน้าเว็บแล้ว (โหมด Static ยังไม่สามารถยิงข้อความเข้ากลุ่ม Lark อัตโนมัติได้ ต้องรันผ่าน Node.js server)',
+        error: err instanceof Error ? err.message : 'ไม่สามารถส่งประกาศเข้ากลุ่ม Lark ได้',
       };
     }
-    const data = JSON.parse(text || '{}') as {
-      ok?: boolean;
-      sent?: boolean;
-      skippedReason?: 'not_configured' | 'disabled';
-      error?: string;
-    };
-    return {
-      ok: Boolean(data.ok && resp.ok),
-      sent: Boolean(data.sent),
-      skippedReason: data.skippedReason,
-      error: data.error,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      sent: false,
-      error: err instanceof Error ? err.message : 'ไม่สามารถส่งประกาศเข้ากลุ่ม Lark ได้',
-    };
   }
+
+  if (shouldUseStaticFallback) {
+    webhookStaticFallbackActive = true;
+    return dispatchAnnouncementWebhookDirectlyFromFirestore(payload);
+  }
+
+  return {
+    ok: false,
+    sent: false,
+    error: 'ไม่สามารถส่งประกาศเข้ากลุ่ม Lark ได้',
+  };
 }

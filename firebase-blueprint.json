@@ -1662,7 +1662,7 @@
     },
     "/team_webhooks/{teamId}": {
       "schema": { "$ref": "#/entities/TeamWebhookConfig" },
-      "description": "Admin-only team webhook configurations."
+      "description": "Team webhook configurations managed and listed by Admin; readable by single teamId for active staff dispatch."
     },
     "/announcement_webhook/{docId}": {
       "schema": { "$ref": "#/entities/AnnouncementWebhookConfig" },

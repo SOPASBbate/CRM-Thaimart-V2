@@ -1541,9 +1541,11 @@ service cloud.firestore {
       allow delete: if (isAdmin() || isTL()) && isValidId(announcementId);
     }
 
-    // Admin-only Team Webhook configurations (fallback when Node.js SQLite backend is unavailable)
+    // Team Webhook configurations (fallback when Node.js SQLite backend is unavailable)
+    // Active staff may get a single team's config by teamId for browser-direct dispatch;
+    // listing and write management remain strictly Admin-only.
     match /team_webhooks/{teamId} {
-      allow get: if isAdmin() && isValidId(teamId);
+      allow get: if isActiveUser() && isValidId(teamId);
       allow list: if isAdmin();
       allow create: if isAdmin() && isValidId(teamId) &&
         isValidTeamWebhook(incoming(), teamId) &&
